@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>machin-sunfish — clean-room sunfish in MFL, 1.14× faster than Blood</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="machin-sunfish">
+<meta property="og:description" content="Clean-room sunfish chess engine in MFL: exact semantic parity, 1.14× faster than Blood's port, 73× faster than python.">
+<meta property="og:url" content="https://javimosch.github.io/machin-sunfish/">
+<meta property="og:image" content="https://javimosch.github.io/machin-sunfish/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root { --bg:#14141a; --panel:#1c1c22; --ink:#e8e6e3; --dim:#9c978f; --amber:#f5a623; --blue:#2b6cb0; }
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:var(--bg); color:var(--ink); font:16px/1.6 -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width:860px; margin:0 auto; padding:0 20px 80px; }
+.hero { text-align:center; padding:56px 0 30px; }
+.hero img { width:112px; height:auto; }
+h1 { font-size:2.2rem; margin:18px 0 6px; letter-spacing:-0.02em; }
+.tag { color:var(--dim); font-size:1.1rem; }
+.win { display:inline-block; background:var(--amber); color:#14141a; font-weight:700; border-radius:8px; padding:6px 16px; margin-top:18px; font-size:1.05rem; }
+.buttons { margin-top:22px; }
+.buttons a { display:inline-block; border:1px solid var(--amber); color:var(--amber); text-decoration:none; border-radius:8px; padding:9px 20px; margin:0 6px; font-weight:600; }
+.buttons a.gh { background:var(--amber); color:#14141a; }
+h2 { margin:44px 0 14px; font-size:1.4rem; border-bottom:1px solid #2c2c34; padding-bottom:8px; }
+table { width:100%; border-collapse:collapse; margin:14px 0; }
+th, td { text-align:left; padding:9px 12px; border-bottom:1px solid #2c2c34; }
+th { color:var(--dim); font-weight:600; font-size:.9rem; }
+td.num { font-variant-numeric:tabular-nums; }
+.hl { color:var(--amber); font-weight:700; }
+.card { background:var(--panel); border-radius:12px; padding:20px 24px; margin:16px 0; }
+pre { background:#0d0d11; border:1px solid #2c2c34; border-radius:10px; padding:16px; overflow-x:auto; font:13px/1.5 ui-monospace, monospace; margin:12px 0; }
+code { font:0.92em ui-monospace, monospace; color:var(--amber); }
+ol, ul { padding-left:24px; } li { margin:7px 0; }
+.small { color:var(--dim); font-size:.92rem; }
+a { color:var(--blue); }
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="hero">
+<img src="icon.svg" alt="machin-sunfish icon — sun over waves">
+<h1>machin-sunfish</h1>
+<div class="tag">Clean-room sunfish-2026 chess engine in MFL</div>
+<div class="win">1.14× faster than Blood — exact semantic parity</div>
+<div class="buttons">
+<a class="gh" href="https://github.com/javimosch/machin-sunfish">GitHub</a>
+<a href="https://github.com/haalp/paint2blood">paint2blood bench</a>
+</div>
+</div>
+
+<h2>The race</h2>
+<p>A rematch against the <a href="https://blood-lang.org">Blood language</a>'s sunfish port from
+<a href="https://github.com/haalp/paint2blood">paint2blood</a>. Round 2 ended 1.5× in Blood's favor.
+Round 3 — no compiler changes, profiling plus cache-layout and branch-elimination work — closes the gap and takes the lead.</p>
+<div class="card">
+<table>
+<tr><th>engine</th><th>median nodes/sec</th><th>mean nodes/sec</th></tr>
+<tr><td class="hl">machin-sunfish</td><td class="num hl">1.674M</td><td class="num">1.684M</td></tr>
+<tr><td>Blood's sunfish</td><td class="num">1.448M</td><td class="num">1.458M</td></tr>
+</table>
+<p class="small">Same machine (i5-13400T), same benchmark, interleaved runs, 10 reps each, <code>go depth 7</code>.
+Repeated measurements: ratio 1.156 and 1.139. Both engines report identical node counts — the searches are
+semantically the same, so this is a pure speed comparison. Versus python sunfish this port is ~73×.</p>
+</div>
+
+<h2>Correctness: exact parity, validated by the opponent's harness</h2>
+<p><code>compare.py</code> from paint2blood diffs <strong>every probe step</strong> of both engines over random games —
+depth, gamma, score, bestmove, cumulative node count:</p>
+<pre>74 searches in 5 games, 1,536 steps, 255,347 positions: 0 different</pre>
+<p>That makes the transposition-table semantics, MTD-bi bound updates, killer persistence, repetition detection,
+null-move pruning, futility/LMR reductions and mate scoring bit-exact — the strongest correctness contract in the competition.</p>
+
+<h2>Build</h2>
+<pre>./build.sh   # concatenates the modules, then:
+# machin build engine2.src -o msun2 --cflags "-O3 -march=native"</pre>
+<p class="small">Exact flags: <code>-O3 -march=native</code> (gcc 13.3). PGO (trained on different input than the benchmark)
+and <code>-flto</code> were both tried and gave no measurable gain. Blood's engine is the harness's own default optimized
+native build (Blood 0.0.28); both sides are ahead-of-time native x86-64 binaries measured identically.</p>
+
+<h2>What made it fast — optimization log</h2>
+<ol>
+<li><strong>Stale-terminating TT probes</strong> — chains stop at the first stale entry; self-limiting chains, no more full-table memsets.</li>
+<li><strong>Cache-sized tables</strong> — 335MB of tables shrunk toward cache-resident sizes, with scan caps for safety.</li>
+<li><strong>Rotation touches only real squares</strong> — padding is rotation-invariant: 32 pairs instead of 60, table-driven case swap.</li>
+<li><strong>No integer division in move packing</strong> — power-of-two bases, shifts and masks in <code>value()</code> (~30 calls/node).</li>
+<li><strong>Byte-class table in move generation</strong> — one lookup replaces the branch chains of the innermost scan loop.</li>
+<li><strong>Compressed TT keys</strong> — compare/copy only the 64 real squares plus state bytes (~40% less probe memory traffic).</li>
+<li><strong>Branchless heavy-piece detection + table-driven PST indexing</strong> — the single biggest win (+11%).</li>
+</ol>
+
+<h2>Clean-room rules</h2>
+<p>No Blood source was read at any point. Implemented from the public GPL upstream
+<code>sunfish.py</code> (pinned commit <code>e396948</code>), paint2blood's public <code>rules.py</code>,
+and the behavioral contract of <code>compare.py</code>.</p>
+<p class="small" style="margin-top:30px">GPLv3 — derivative work of sunfish. Icon: sun over waves, hand-made SVG.</p>
+</div>
+</body>
+</html>

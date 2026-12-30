@@ -1,0 +1,240 @@
+// transposition tables — exact full-position keys, open addressing, generation-tagged
+// slot stride 160: 0-135 key, 136 aux i32 (depth), 140 val1 i32 (lower/move), 144 val2 i32 (upper), 152 gen i64
+// cx slots: 16 ts, 24 tm, 32 hs, 72 tsgen, 80 tmgen, 88 inserts-since-reset counter
+
+// tp_score: 2^21 slots. probe for (pos, depth); insert=1 writes key+gen if absent. returns slot index or -1
+func tsprobe(cx, pos, depth, insert) {
+    ts := peek_i64(cx, 16)
+    gen := peek_i64(cx, 72)
+    h := hashpos(pos) + depth * 805306457
+    if h < 0 {
+        h = 0 - h
+    }
+    s := h & 2097151
+    for 1 == 1 {
+        base := ts + s * 160
+        g := peek_i64(base, 152)
+        if g == gen {
+            if peek_i32(base, 136) == depth {
+                if poseq(base, pos) == 1 {
+                    return s
+                }
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i32(base, 136, depth)
+                poke_i32(base, 140, -69290)
+                poke_i32(base, 144, 69290)
+                poke_i64(base, 152, gen)
+                cnt := peek_i64(cx, 88)
+                poke_i64(cx, 88, cnt + 1)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 131071
+    }
+    return -1
+}
+
+func copypos136(pos, dst) {
+    r := 2
+    for r < 10 {
+        poke_i64(dst, 24 + r * 8, peek_i64(pos, r * 10 + 1))
+        r = r + 1
+    }
+    poke_i64(dst, 24 + 80, peek_i64(pos, 120))
+    poke_i64(dst, 24 + 88, peek_i64(pos, 128))
+}
+
+// compare pos key bytes against slot key area
+func poseqslot(base, pos) {
+    r := 2
+    for r < 10 {
+        if peek_i64(base, 24 + r * 8) != peek_i64(pos, r * 10 + 1) {
+            return 0
+        }
+        r = r + 1
+    }
+    if peek_i64(base, 24 + 80) != peek_i64(pos, 120) {
+        return 0
+    }
+    if peek_i64(base, 24 + 88) != peek_i64(pos, 128) {
+        return 0
+    }
+    return 1
+}
+
+// tp_move: 2^19 slots, keyed by position only. returns slot or -1
+func tmprobe(cx, pos, insert) {
+    tm := peek_i64(cx, 24)
+    gen := peek_i64(cx, 80)
+    h := hashpos(pos)
+    s := h & 524287
+    for 1 == 1 {
+        base := tm + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if poseqslot(base, pos) == 1 {
+                return s
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i64(base, 0, gen)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 524287
+    }
+    return -1
+}
+
+func tmget(cx, pos) {
+    tm := peek_i64(cx, 24)
+    s := tmprobeh(cx, pos, 0, hashpos(pos))
+    if s < 0 {
+        return 0
+    }
+    return peek_i32(tm + s * 160, 12)
+}
+
+func tmput(cx, pos, mv) {
+    tm := peek_i64(cx, 24)
+    s := tmprobe(cx, pos, 1)
+    poke_i32(tm + s * 160, 140, mv)
+}
+
+// history set: 2^13 slots, positions only
+func hsinsert(cx, pos) {
+    hs := peek_i64(cx, 32)
+    h := hashpos(pos)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 0
+            }
+        } else {
+            copypos136(pos, base)
+            poke_i64(base, 0, 1)
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}
+
+func hshas(cx, pos) {
+    hs := peek_i64(cx, 32)
+    h := hashpos(pos)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 1
+            }
+        } else {
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}
+
+// fused ts probe: one pass for lookup+store. returns slot; caller checks gen-match state via out flags
+// hash precomputed by caller. found: returns slot >= 0 and writes 1 at flagp; absent: inserts if insert=1
+func tsprobeh(cx, pos, depth, insert, h) {
+    ts := peek_i64(cx, 16)
+    gen := peek_i64(cx, 72)
+    h2 := h + depth * 805306457
+    if h2 < 0 {
+        h2 = 0 - h2
+    }
+    s := h2 & 131071
+    free := -1
+    for 1 == 1 {
+        base := ts + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if peek_i32(base, 8) == depth {
+                if poseqslot(base, pos) == 1 {
+                    return s
+                }
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i32(base, 8, depth)
+                poke_i32(base, 12, -69290)
+                poke_i32(base, 16, 69290)
+                poke_i64(base, 0, gen)
+                cnt := peek_i64(cx, 88)
+                poke_i64(cx, 88, cnt + 1)
+                return 0 - s - 2
+            }
+            return -1
+        }
+        s = (s + 1) & 131071
+    }
+    return -1
+}
+
+// tm probe with precomputed hash
+func tmprobeh(cx, pos, insert, h) {
+    tm := peek_i64(cx, 24)
+    gen := peek_i64(cx, 80)
+    s := h & 131071
+    start := s
+    for 1 == 1 {
+        base := tm + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if poseqslot(base, pos) == 1 {
+                return s
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i64(base, 0, gen)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 131071
+        if s == start {
+            return -1
+        }
+    }
+    return -1
+}
+
+func hsprobeh(cx, pos, h) {
+    hs := peek_i64(cx, 32)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 1
+            }
+        } else {
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}

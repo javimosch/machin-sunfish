@@ -1,0 +1,173 @@
+// position primitives — exact sunfish-2026 semantics
+// pos stride 160: 0-119 board, 120 score i32, 124 wc0,125 wc1,126 bc0,127 bc1 (u8), 128 ep i32, 132 kp i32
+// move encoding: i + j*256 + prom*65536 (prom = uppercase ascii or 0)
+
+func isupperpiece(c) {
+    if c == 80 || c == 78 || c == 66 || c == 82 || c == 81 || c == 75 {
+        return 1
+    }
+    return 0
+}
+
+func islowerpiece(c) {
+    if c == 112 || c == 110 || c == 98 || c == 114 || c == 113 || c == 107 {
+        return 1
+    }
+    return 0
+}
+
+// compare 136 key bytes of two positions: 1 if equal
+func poseq(a, b) {
+    k := 0
+    for k < 17 {
+        if peek_i64(a, k * 8) != peek_i64(b, k * 8) {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+func copypos(src, dst) {
+    k := 0
+    for k < 20 {
+        poke_i64(dst, k * 8, peek_i64(src, k * 8))
+        k = k + 1
+    }
+}
+
+func hashpos(pos) {
+    h1 := 1469598103934665603
+    h2 := 1099511628211
+    k := 0
+    for k < 16 {
+        h1 = (h1 ^ peek_i64(pos, k * 8)) * 1099511628211
+        h2 = (h2 ^ peek_i64(pos, (k + 1) * 8)) * 1099511628211
+        k = k + 2
+    }
+    h := ((h1 ^ peek_i64(pos, 128)) * 1099511628211) ^ h2
+    h = h ^ (h >> 32)
+    if h < 0 {
+        h = 0 - h
+    }
+    return h
+}
+
+// directions offset/count per piecenum P0 N1 B2 R3 Q4 K5
+func diroff(pn) {
+    if pn == 0 { return 3360 }
+    if pn == 1 { return 3376 }
+    if pn == 2 { return 3408 }
+    if pn == 3 { return 3424 }
+    if pn == 4 { return 3440 }
+    return 3472
+}
+
+func dircount(pn) {
+    if pn == 1 || pn == 4 || pn == 5 {
+        return 8
+    }
+    return 4
+}
+
+// generate moves in exact sunfish order into out (i32 array), return count
+func genmoves(cx, pos, out) {
+    tb := peek_i64(cx, 0)
+    n := 0
+    row := 2
+    i := 21
+    for row < 10 {
+        f := 1
+        for f < 9 {
+        i = row * 10 + f
+        p := peek_u8(pos, i)
+        ct := tb + 6400
+        if peek_u8(ct, p) == 1 {
+            off := peek_i32(tb, 6656 + p * 4)
+            nd := peek_u8(tb, 7424 + p)
+            di := 0
+            for di < nd {
+                d := peek_i32(tb, off + di * 4)
+                j := i
+                for 1 == 1 {
+                    j = j + d
+                    q := peek_u8(pos, j)
+                    cq := peek_u8(ct, q)
+                    if (cq & 3) != 0 {
+                        break
+                    }
+                    if p == 80 {
+                        if d == -10 || d == -20 {
+                            if q != 46 {
+                                break
+                            }
+                        }
+                        if d == -20 {
+                            if i < 81 {
+                                break
+                            }
+                            if peek_u8(pos, i - 10) != 46 {
+                                break
+                            }
+                        }
+                        if d == -11 || d == -9 {
+                            if q == 46 {
+                                ep := peek_i32(pos, 128)
+                                kp := peek_i32(pos, 132)
+                                if j != ep {
+                                    df := j - kp
+                                    if df < 0 {
+                                        df = 0 - df
+                                    }
+                                    if df > 1 {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if j >= 21 && j <= 28 {
+                            poke_i32(out, n * 4, i + j * 256 + 78 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 66 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 82 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 81 * 65536)
+                            n = n + 1
+                            break
+                        }
+                    }
+                    poke_i32(out, n * 4, i + j * 256)
+                    n = n + 1
+                    if p == 80 || p == 78 || p == 75 {
+                        break
+                    }
+                    if cq == 4 {
+                        break
+                    }
+                    if i == 91 {
+                        if peek_u8(pos, j + 1) == 75 {
+                            if peek_u8(pos, 124) == 1 {
+                                poke_i32(out, n * 4, j + 1 + (j - 1) * 256)
+                                n = n + 1
+                            }
+                        }
+                    }
+                    if i == 98 {
+                        if peek_u8(pos, j - 1) == 75 {
+                            if peek_u8(pos, 125) == 1 {
+                                poke_i32(out, n * 4, j - 1 + (j + 1) * 256)
+                                n = n + 1
+                            }
+                        }
+                    }
+                }
+                di = di + 1
+            }
+        }
+        f = f + 1
+        }
+        row = row + 1
+    }
+    return n
+}

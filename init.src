@@ -1,0 +1,62 @@
+func initpos(pos) {
+    k := 0
+    for k < 120 {
+        poke_u8(pos, k, 32)
+        k = k + 1
+    }
+    k = 0
+    for k < 120 {
+        if (k + 1) % 10 == 0 {
+            poke_u8(pos, k, 10)
+        }
+        k = k + 1
+    }
+    // row 2 (idx 21-28): rnbqkbnr lowercase
+    poke_u8(pos, 21, 114)
+    poke_u8(pos, 22, 110)
+    poke_u8(pos, 23, 98)
+    poke_u8(pos, 24, 113)
+    poke_u8(pos, 25, 107)
+    poke_u8(pos, 26, 98)
+    poke_u8(pos, 27, 110)
+    poke_u8(pos, 28, 114)
+    // row 3 (31-38): pawns lowercase
+    f := 0
+    for f < 8 {
+        poke_u8(pos, 31 + f, 112)
+        poke_u8(pos, 81 + f, 80)
+        f = f + 1
+    }
+    // rows 4-7 dots
+    r := 0
+    for r < 4 {
+        f = 0
+        for f < 8 {
+            poke_u8(pos, 41 + r * 10 + f, 46)
+            f = f + 1
+        }
+        r = r + 1
+    }
+    // row 9 (91-98): RNBQKBNR uppercase
+    poke_u8(pos, 91, 82)
+    poke_u8(pos, 92, 78)
+    poke_u8(pos, 93, 66)
+    poke_u8(pos, 94, 81)
+    poke_u8(pos, 95, 75)
+    poke_u8(pos, 96, 66)
+    poke_u8(pos, 97, 78)
+    poke_u8(pos, 98, 82)
+    poke_i32(pos, 120, 0)
+    poke_u8(pos, 124, 1)
+    poke_u8(pos, 125, 1)
+    poke_u8(pos, 126, 1)
+    poke_u8(pos, 127, 1)
+    poke_i32(pos, 128, 0)
+    poke_i32(pos, 132, 0)
+    poke_u8(pos, 136, 1)
+}
+
+func parsesq(c1, c2) {
+    return 91 + (c1 - 97) - 10 * (c2 - 49)
+}
+

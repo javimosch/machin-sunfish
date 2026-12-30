@@ -1,0 +1,110 @@
+// UCI loop + initial position
+
+func main() {
+    tb := alloc(16384)
+    setup_tables(tb)
+    setup_rottab(tb)
+    setup_class(tb)
+    setup_heavy(tb)
+    cx := alloc(256)
+    pool := alloc(25600)
+    ts := alloc(20971520)
+    tm := alloc(20971520)
+    hs := alloc(1310720)
+    hist := alloc(40960)
+    mvpool := alloc(163840)
+    skpool := alloc(327680)
+    poke_i64(cx, 0, tb)
+    poke_i64(cx, 8, pool)
+    poke_i64(cx, 16, ts)
+    poke_i64(cx, 24, tm)
+    poke_i64(cx, 32, hs)
+    poke_i64(cx, 40, 0)
+    poke_i64(cx, 48, hist)
+    poke_i64(cx, 56, 1)
+    poke_i64(cx, 64, 0)
+    poke_i64(cx, 72, 1)
+    poke_i64(cx, 80, 1)
+    poke_i64(cx, 88, 0)
+    poke_i64(cx, 96, mvpool)
+    poke_i64(cx, 104, skpool)
+    initpos(hist)
+    for 1 == 1 {
+        line := input()
+        if line == "" {
+            return
+        }
+        parts := split(line, " ")
+        cmd := parts[0]
+        if cmd == "quit" {
+            return
+        }
+        if cmd == "uci" {
+            println("id name machin-sunfish")
+            println("uciok")
+        }
+        if cmd == "isready" {
+            println("readyok")
+        }
+        if cmd == "ucinewgame" {
+            tg := peek_i64(cx, 80)
+            poke_i64(cx, 80, tg + 1)
+        }
+        if cmd == "position" {
+            initpos(hist)
+            hlen := 1
+            np := len(parts)
+            mi := np
+            k := 0
+            for k < np {
+                if parts[k] == "moves" {
+                    mi = k + 1
+                }
+                k = k + 1
+            }
+            for mi < np {
+                mvb := bytes(parts[mi])
+                if len(mvb) > 3 {
+                c1 := byte_at(mvb, 0)
+                c2 := byte_at(mvb, 1)
+                c3 := byte_at(mvb, 2)
+                c4 := byte_at(mvb, 3)
+                i := parsesq(c1, c2)
+                j := parsesq(c3, c4)
+                prom := 0
+                if len(mvb) > 4 {
+                    pb := byte_at(mvb, 4)
+                    if pb >= 97 {
+                        prom = pb - 32
+                    } else {
+                        prom = pb
+                    }
+                }
+                if hlen % 2 == 0 {
+                    i = 119 - i
+                    j = 119 - j
+                }
+                mv := i + j * 256 + prom * 65536
+                src := hist + (hlen - 1) * 160
+                dst := hist + hlen * 160
+                applymove(cx, src, mv, dst)
+                hlen = hlen + 1
+                }
+                mi = mi + 1
+            }
+            poke_i64(cx, 56, hlen)
+        }
+        if cmd == "go" {
+            depth := 0
+            k := 1
+            np := len(parts)
+            for k < np {
+                if parts[k] == "depth" {
+                    depth = parse_int(parts[k + 1])
+                }
+                k = k + 1
+            }
+            gosearch(cx, depth)
+        }
+    }
+}

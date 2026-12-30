@@ -1,0 +1,132 @@
+// driver: iterative deepening + trace output, exact sunfish search() semantics
+
+func pymod10(x) {
+    r := x % 10
+    if r < 0 {
+        r = r + 10
+    }
+    return r
+}
+
+// render square idx into out (2 bytes): python render(i) exact
+func rendsq(idx, out) {
+    x := idx - 91
+    f := pymod10(x)
+    fl := (x - f) / 10
+    poke_u8(out, 0, 97 + f)
+    poke_u8(out, 1, 48 + 1 - fl)
+}
+
+// render move into out buffer (nul-terminated), unrotating if black view (hlen even)
+// returns nothing; out gets e.g. "b1c3" or "a7a8q"
+func rendmove(mv, hlen, out) {
+    i := mv % 256
+    j := (mv / 256) % 256
+    prom := mv / 65536
+    if hlen % 2 == 0 {
+        i = 119 - i
+        j = 119 - j
+    }
+    rendsq(i, out)
+    rendsq(j, out + 2)
+    if prom != 0 {
+        poke_u8(out, 4, prom + 32)
+        poke_u8(out, 5, 0)
+    } else {
+        poke_u8(out, 4, 0)
+    }
+}
+
+func pfloor2(v) {
+    r := v / 2
+    if v < 0 {
+        if v % 2 != 0 {
+            r = r - 1
+        }
+    }
+    return r
+}
+
+func memset0(p, bytes) {
+    k := 0
+    words := bytes / 8
+    for k < words {
+        poke_i64(p, k * 8, 0)
+        k = k + 1
+    }
+}
+
+// run one search: iterative deepening 1..targetdepth, printing every probe step
+func gosearch(cx, targetdepth) {
+    hist := peek_i64(cx, 48)
+    hlen := peek_i64(cx, 56)
+    rootpos := hist + (hlen - 1) * 160
+    // clear tp_score: bump generation; occasionally re-memset for virgin supply
+    gen := peek_i64(cx, 72)
+    poke_i64(cx, 72, gen + 1)
+
+    // rebuild history set
+    hs := peek_i64(cx, 32)
+    memset0(hs, 1310720)
+    hi := 0
+    for hi < hlen {
+        hsinsert(cx, hist + hi * 160)
+        hi = hi + 1
+    }
+    // king table selection
+    haswq := 0
+    hasbq := 0
+    k := 0
+    for k < 120 {
+        cc := peek_u8(rootpos, k)
+        if cc == 81 {
+            haswq = 1
+        }
+        if cc == 113 {
+            hasbq = 1
+        }
+        k = k + 1
+    }
+    useend := 1
+    if haswq == 1 && hasbq == 1 {
+        useend = 0
+    }
+    poke_i64(cx, 64, useend)
+    // reset nodes
+    poke_i64(cx, 40, 0)
+    gamma := 0
+    depth := 1
+    sqbuf := alloc(16)
+    for depth <= targetdepth {
+        lower := 1 - 69290
+        upper := 69290
+        for lower < upper - 15 {
+            score := bound(cx, rootpos, gamma, depth, 1, 0)
+            if score >= gamma {
+                lower = score
+            }
+            if score < gamma {
+                upper = score
+            }
+            kmv := tmget(cx, rootpos)
+            nodes := peek_i64(cx, 40)
+            if kmv == 0 {
+                println("info string", depth, gamma, score, "-", nodes)
+            } else {
+                rendmove(kmv, hlen, sqbuf)
+                println("info string", depth, gamma, score, ptr_str(sqbuf), nodes)
+            }
+            gamma = pfloor2(lower + upper + 1)
+        }
+        depth = depth + 1
+    }
+    // bestmove: from last tp_move
+    kmv2 := tmget(cx, rootpos)
+    if kmv2 == 0 {
+        println("bestmove", "-")
+    } else {
+        rendmove(kmv2, hlen, sqbuf)
+        println("bestmove", ptr_str(sqbuf))
+    }
+    flush()
+}

@@ -1,0 +1,1830 @@
+// machin-sunfish: sunfish-2026-semantics chess engine in MFL
+// board: sunfish layout, 10-wide, 120 bytes ASCII. A1=91,H1=98,A8=21,H8=28. N=-10,E=1,S=10,W=-1
+// pos block 128B: [0..119] board ASCII, 120 score i32, 124 wc, 125 bc, 126 ep, 127 kp
+// castling bits: bit0 = west/queenside right, bit1 = east/kingside right (per side-to-move orientation)
+
+// pst tables at mem TB: 6 pieces order P,N,B,R,Q,K; each 120 i32 -> 2880 bytes at TB+0
+// K_END table 120 i32 at TB+2880. directions at TB+3360: P 4 i32, N 8, B 4, R 4, Q 8, K 8 -> 32 i32 = 128 bytes
+// piece values not needed separately (folded into pst)
+
+func piecenum(c) {
+    if c == 80 { return 0 }
+    if c == 78 { return 1 }
+    if c == 66 { return 2 }
+    if c == 82 { return 3 }
+    if c == 81 { return 4 }
+    if c == 75 { return 5 }
+    return 0
+}
+
+func pstval(tb, useend, c, i) {
+    pb := peek_i32(tb, 8448 + c * 4)
+    if pb == 2400 {
+        if useend == 1 {
+            return peek_i32(tb, 2880 + i * 4)
+        }
+    }
+    return peek_i32(tb, pb + i * 4)
+}
+
+func isupper(c) {
+    if c >= 65 {
+        if c <= 90 {
+            return 1
+        }
+    }
+    return 0
+}
+
+func islowerascii(c) {
+    if c >= 97 {
+        if c <= 122 {
+            return 1
+        }
+    }
+    return 0
+}
+
+func toupper(c) {
+    if islowerascii(c) == 1 {
+        return c - 32
+    }
+    return c
+}
+
+// rotate board bytes in place: reverse + swapcase, only bytes 0..119
+func rotateboard(b) {
+    i := 0
+    for i < 120 {
+        j := 119 - i
+        if i < j {
+            x := peek_u8(b, i)
+            y := peek_u8(b, j)
+            if isupper(x) == 1 {
+                x = x + 32
+            } else {
+                if islowerascii(x) == 1 {
+                    x = x - 32
+                }
+            }
+            if isupper(y) == 1 {
+                y = y + 32
+            } else {
+                if islowerascii(y) == 1 {
+                    y = y - 32
+                }
+            }
+            poke_u8(b, i, y)
+            poke_u8(b, j, x)
+        }
+        i = i + 1
+    }
+}
+
+func copystate(dst, src) {
+    i := 0
+    for i < 16 {
+        poke_i64(dst, i * 8, peek_i64(src, i * 8))
+        i = i + 1
+    }
+}
+// transposition tables — exact full-position keys, open addressing, generation-tagged
+// slot stride 160: 0-135 key, 136 aux i32 (depth), 140 val1 i32 (lower/move), 144 val2 i32 (upper), 152 gen i64
+// cx slots: 16 ts, 24 tm, 32 hs, 72 tsgen, 80 tmgen, 88 inserts-since-reset counter
+
+// tp_score: 2^21 slots. probe for (pos, depth); insert=1 writes key+gen if absent. returns slot index or -1
+func tsprobe(cx, pos, depth, insert) {
+    ts := peek_i64(cx, 16)
+    gen := peek_i64(cx, 72)
+    h := hashpos(pos) + depth * 805306457
+    if h < 0 {
+        h = 0 - h
+    }
+    s := h & 2097151
+    for 1 == 1 {
+        base := ts + s * 160
+        g := peek_i64(base, 152)
+        if g == gen {
+            if peek_i32(base, 136) == depth {
+                if poseq(base, pos) == 1 {
+                    return s
+                }
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i32(base, 136, depth)
+                poke_i32(base, 140, -69290)
+                poke_i32(base, 144, 69290)
+                poke_i64(base, 152, gen)
+                cnt := peek_i64(cx, 88)
+                poke_i64(cx, 88, cnt + 1)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 131071
+    }
+    return -1
+}
+
+func copypos136(pos, dst) {
+    r := 2
+    for r < 10 {
+        poke_i64(dst, 24 + r * 8, peek_i64(pos, r * 10 + 1))
+        r = r + 1
+    }
+    poke_i64(dst, 24 + 80, peek_i64(pos, 120))
+    poke_i64(dst, 24 + 88, peek_i64(pos, 128))
+}
+
+// compare pos key bytes against slot key area
+func poseqslot(base, pos) {
+    r := 2
+    for r < 10 {
+        if peek_i64(base, 24 + r * 8) != peek_i64(pos, r * 10 + 1) {
+            return 0
+        }
+        r = r + 1
+    }
+    if peek_i64(base, 24 + 80) != peek_i64(pos, 120) {
+        return 0
+    }
+    if peek_i64(base, 24 + 88) != peek_i64(pos, 128) {
+        return 0
+    }
+    return 1
+}
+
+// tp_move: 2^19 slots, keyed by position only. returns slot or -1
+func tmprobe(cx, pos, insert) {
+    tm := peek_i64(cx, 24)
+    gen := peek_i64(cx, 80)
+    h := hashpos(pos)
+    s := h & 524287
+    for 1 == 1 {
+        base := tm + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if poseqslot(base, pos) == 1 {
+                return s
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i64(base, 0, gen)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 524287
+    }
+    return -1
+}
+
+func tmget(cx, pos) {
+    tm := peek_i64(cx, 24)
+    s := tmprobeh(cx, pos, 0, hashpos(pos))
+    if s < 0 {
+        return 0
+    }
+    return peek_i32(tm + s * 160, 12)
+}
+
+func tmput(cx, pos, mv) {
+    tm := peek_i64(cx, 24)
+    s := tmprobe(cx, pos, 1)
+    poke_i32(tm + s * 160, 140, mv)
+}
+
+// history set: 2^13 slots, positions only
+func hsinsert(cx, pos) {
+    hs := peek_i64(cx, 32)
+    h := hashpos(pos)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 0
+            }
+        } else {
+            copypos136(pos, base)
+            poke_i64(base, 0, 1)
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}
+
+func hshas(cx, pos) {
+    hs := peek_i64(cx, 32)
+    h := hashpos(pos)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 1
+            }
+        } else {
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}
+
+// fused ts probe: one pass for lookup+store. returns slot; caller checks gen-match state via out flags
+// hash precomputed by caller. found: returns slot >= 0 and writes 1 at flagp; absent: inserts if insert=1
+func tsprobeh(cx, pos, depth, insert, h) {
+    ts := peek_i64(cx, 16)
+    gen := peek_i64(cx, 72)
+    h2 := h + depth * 805306457
+    if h2 < 0 {
+        h2 = 0 - h2
+    }
+    s := h2 & 131071
+    free := -1
+    for 1 == 1 {
+        base := ts + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if peek_i32(base, 8) == depth {
+                if poseqslot(base, pos) == 1 {
+                    return s
+                }
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i32(base, 8, depth)
+                poke_i32(base, 12, -69290)
+                poke_i32(base, 16, 69290)
+                poke_i64(base, 0, gen)
+                cnt := peek_i64(cx, 88)
+                poke_i64(cx, 88, cnt + 1)
+                return 0 - s - 2
+            }
+            return -1
+        }
+        s = (s + 1) & 131071
+    }
+    return -1
+}
+
+// tm probe with precomputed hash
+func tmprobeh(cx, pos, insert, h) {
+    tm := peek_i64(cx, 24)
+    gen := peek_i64(cx, 80)
+    s := h & 131071
+    start := s
+    for 1 == 1 {
+        base := tm + s * 160
+        g := peek_i64(base, 0)
+        if g == gen {
+            if poseqslot(base, pos) == 1 {
+                return s
+            }
+        } else {
+            if insert == 1 {
+                copypos136(pos, base)
+                poke_i64(base, 0, gen)
+                return s
+            }
+            if g == 0 {
+                return -1
+            }
+        }
+        s = (s + 1) & 131071
+        if s == start {
+            return -1
+        }
+    }
+    return -1
+}
+
+func hsprobeh(cx, pos, h) {
+    hs := peek_i64(cx, 32)
+    s := h & 8191
+    for 1 == 1 {
+        base := hs + s * 160
+        g := peek_i64(base, 0)
+        if g == 1 {
+            if poseqslot(base, pos) == 1 {
+                return 1
+            }
+        } else {
+            return 0
+        }
+        s = (s + 1) & 8191
+    }
+    return 0
+}
+// position primitives — exact sunfish-2026 semantics
+// pos stride 160: 0-119 board, 120 score i32, 124 wc0,125 wc1,126 bc0,127 bc1 (u8), 128 ep i32, 132 kp i32
+// move encoding: i + j*256 + prom*65536 (prom = uppercase ascii or 0)
+
+func isupperpiece(c) {
+    if c == 80 || c == 78 || c == 66 || c == 82 || c == 81 || c == 75 {
+        return 1
+    }
+    return 0
+}
+
+func islowerpiece(c) {
+    if c == 112 || c == 110 || c == 98 || c == 114 || c == 113 || c == 107 {
+        return 1
+    }
+    return 0
+}
+
+// compare 136 key bytes of two positions: 1 if equal
+func poseq(a, b) {
+    k := 0
+    for k < 17 {
+        if peek_i64(a, k * 8) != peek_i64(b, k * 8) {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+func copypos(src, dst) {
+    k := 0
+    for k < 20 {
+        poke_i64(dst, k * 8, peek_i64(src, k * 8))
+        k = k + 1
+    }
+}
+
+func hashpos(pos) {
+    h1 := 1469598103934665603
+    h2 := 1099511628211
+    k := 0
+    for k < 16 {
+        h1 = (h1 ^ peek_i64(pos, k * 8)) * 1099511628211
+        h2 = (h2 ^ peek_i64(pos, (k + 1) * 8)) * 1099511628211
+        k = k + 2
+    }
+    h := ((h1 ^ peek_i64(pos, 128)) * 1099511628211) ^ h2
+    h = h ^ (h >> 32)
+    if h < 0 {
+        h = 0 - h
+    }
+    return h
+}
+
+// directions offset/count per piecenum P0 N1 B2 R3 Q4 K5
+func diroff(pn) {
+    if pn == 0 { return 3360 }
+    if pn == 1 { return 3376 }
+    if pn == 2 { return 3408 }
+    if pn == 3 { return 3424 }
+    if pn == 4 { return 3440 }
+    return 3472
+}
+
+func dircount(pn) {
+    if pn == 1 || pn == 4 || pn == 5 {
+        return 8
+    }
+    return 4
+}
+
+// generate moves in exact sunfish order into out (i32 array), return count
+func genmoves(cx, pos, out) {
+    tb := peek_i64(cx, 0)
+    n := 0
+    row := 2
+    i := 21
+    for row < 10 {
+        f := 1
+        for f < 9 {
+        i = row * 10 + f
+        p := peek_u8(pos, i)
+        ct := tb + 6400
+        if peek_u8(ct, p) == 1 {
+            off := peek_i32(tb, 6656 + p * 4)
+            nd := peek_u8(tb, 7424 + p)
+            di := 0
+            for di < nd {
+                d := peek_i32(tb, off + di * 4)
+                j := i
+                for 1 == 1 {
+                    j = j + d
+                    q := peek_u8(pos, j)
+                    cq := peek_u8(ct, q)
+                    if (cq & 3) != 0 {
+                        break
+                    }
+                    if p == 80 {
+                        if d == -10 || d == -20 {
+                            if q != 46 {
+                                break
+                            }
+                        }
+                        if d == -20 {
+                            if i < 81 {
+                                break
+                            }
+                            if peek_u8(pos, i - 10) != 46 {
+                                break
+                            }
+                        }
+                        if d == -11 || d == -9 {
+                            if q == 46 {
+                                ep := peek_i32(pos, 128)
+                                kp := peek_i32(pos, 132)
+                                if j != ep {
+                                    df := j - kp
+                                    if df < 0 {
+                                        df = 0 - df
+                                    }
+                                    if df > 1 {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if j >= 21 && j <= 28 {
+                            poke_i32(out, n * 4, i + j * 256 + 78 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 66 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 82 * 65536)
+                            n = n + 1
+                            poke_i32(out, n * 4, i + j * 256 + 81 * 65536)
+                            n = n + 1
+                            break
+                        }
+                    }
+                    poke_i32(out, n * 4, i + j * 256)
+                    n = n + 1
+                    if p == 80 || p == 78 || p == 75 {
+                        break
+                    }
+                    if cq == 4 {
+                        break
+                    }
+                    if i == 91 {
+                        if peek_u8(pos, j + 1) == 75 {
+                            if peek_u8(pos, 124) == 1 {
+                                poke_i32(out, n * 4, j + 1 + (j - 1) * 256)
+                                n = n + 1
+                            }
+                        }
+                    }
+                    if i == 98 {
+                        if peek_u8(pos, j - 1) == 75 {
+                            if peek_u8(pos, 125) == 1 {
+                                poke_i32(out, n * 4, j - 1 + (j + 1) * 256)
+                                n = n + 1
+                            }
+                        }
+                    }
+                }
+                di = di + 1
+            }
+        }
+        f = f + 1
+        }
+        row = row + 1
+    }
+    return n
+}
+// value() and move application — exact sunfish semantics
+
+func value(cx, pos, mv) {
+    tb := peek_i64(cx, 0)
+    useend := peek_i64(cx, 64)
+    i := mv & 255
+    j := (mv >> 8) & 255
+    prom := mv >> 16
+    p := peek_u8(pos, i)
+    q := peek_u8(pos, j)
+    score := pstval(tb, useend, p, j) - pstval(tb, useend, p, i)
+    if islowerpiece(q) == 1 {
+        score = score + pstval(tb, useend, toupper(q), 119 - j)
+    }
+    kp := peek_i32(pos, 132)
+    df := j - kp
+    if df < 0 {
+        df = 0 - df
+    }
+    if df < 2 {
+        score = score + pstval(tb, useend, 75, 119 - j)
+    }
+    if p == 75 {
+        dd := i - j
+        if dd < 0 {
+            dd = 0 - dd
+        }
+        if dd == 2 {
+            score = score + pstval(tb, useend, 82, (i + j) / 2)
+            corner := 98
+            if j < i {
+                corner = 91
+            }
+            score = score - pstval(tb, useend, 82, corner)
+        }
+    }
+    if p == 80 {
+        if j >= 21 && j <= 28 {
+            score = score + pstval(tb, useend, prom, j) - pstval(tb, useend, 80, j)
+        }
+        ep := peek_i32(pos, 128)
+        if j == ep {
+            score = score + pstval(tb, useend, 80, 119 - (j + 10))
+        }
+    }
+    return score
+}
+
+// rotate board bytes in place (reverse + swapcase), then fix scalar fields
+// expects pre-rotation values already in dst; swaps wc<->bc, negates score, rotates ep/kp (nullmove zeroes them)
+func rotatepos(dst, nullmove, rt) {
+    heavy := 0
+    row := 20
+    for row < 60 {
+        cc := 1
+        for cc < 9 {
+            a := row + cc
+            b := 119 - a
+            ca := peek_u8(rt, peek_u8(dst, a))
+            cb := peek_u8(rt, peek_u8(dst, b))
+            poke_u8(dst, a, cb)
+            poke_u8(dst, b, ca)
+            heavy = heavy | peek_u8(rt, 4096 + cb)
+            heavy = heavy | peek_u8(rt, 4096 + ca)
+            cc = cc + 1
+        }
+        row = row + 10
+    }
+    poke_u8(dst, 136, heavy)
+    sc := peek_i32(dst, 120)
+    poke_i32(dst, 120, 0 - sc)
+    w0 := peek_u8(dst, 124)
+    w1 := peek_u8(dst, 125)
+    b0 := peek_u8(dst, 126)
+    b1 := peek_u8(dst, 127)
+    poke_u8(dst, 124, b0)
+    poke_u8(dst, 125, b1)
+    poke_u8(dst, 126, w0)
+    poke_u8(dst, 127, w1)
+    ep := peek_i32(dst, 128)
+    kp := peek_i32(dst, 132)
+    if nullmove == 1 {
+        poke_i32(dst, 128, 0)
+        poke_i32(dst, 132, 0)
+    } else {
+        if ep != 0 {
+            poke_i32(dst, 128, 119 - ep)
+        }
+        if kp != 0 {
+            poke_i32(dst, 132, 119 - kp)
+        }
+    }
+}
+
+// apply move src->dst and rotate (full sunfish move())
+func applymove(cx, pos, mv, dst) {
+    i := mv & 255
+    j := (mv >> 8) & 255
+    prom := mv >> 16
+    p := peek_u8(pos, i)
+    // copy board
+    k := 0
+    for k < 15 {
+        poke_i64(dst, k * 8, peek_i64(pos, k * 8))
+        k = k + 1
+    }
+    sc := peek_i32(pos, 120) + value(cx, pos, mv)
+    poke_i32(dst, 120, sc)
+    poke_u8(dst, j, p)
+    poke_u8(dst, i, 46)
+    w0 := peek_u8(pos, 124)
+    w1 := peek_u8(pos, 125)
+    b0 := peek_u8(pos, 126)
+    b1 := peek_u8(pos, 127)
+    if i == 91 {
+        w0 = 0
+    }
+    if i == 98 {
+        w1 = 0
+    }
+    if j == 28 {
+        b0 = 0
+    }
+    if j == 21 {
+        b1 = 0
+    }
+    ep := 0
+    kp := 0
+    if p == 75 {
+        w0 = 0
+        w1 = 0
+        dd := i - j
+        if dd < 0 {
+            dd = 0 - dd
+        }
+        if dd == 2 {
+            kp = (i + j) / 2
+            corner := 98
+            if j < i {
+                corner = 91
+            }
+            poke_u8(dst, corner, 46)
+            poke_u8(dst, kp, 82)
+        }
+    }
+    if p == 80 {
+        if j >= 21 && j <= 28 {
+            poke_u8(dst, j, prom)
+        }
+        if j - i == -20 {
+            ep = i - 10
+        }
+        oep := peek_i32(pos, 128)
+        if j == oep {
+            poke_u8(dst, j + 10, 46)
+        }
+    }
+    poke_u8(dst, 124, w0)
+    poke_u8(dst, 125, w1)
+    poke_u8(dst, 126, b0)
+    poke_u8(dst, 127, b1)
+    poke_i32(dst, 128, ep)
+    poke_i32(dst, 132, kp)
+    tb := peek_i64(cx, 0)
+    rotatepos(dst, 0, tb + 4096)
+}
+
+// null move rotation: rotate only, ep/kp zeroed
+func nullrotate(cx, pos, dst) {
+    k := 0
+    for k < 20 {
+        poke_i64(dst, k * 8, peek_i64(pos, k * 8))
+        k = k + 1
+    }
+    tb := peek_i64(cx, 0)
+    rotatepos(dst, 1, tb + 4096)
+}
+
+// king capture: first move (in gen order) capturing king or landing within 1 of kp; 0 if none
+func kingcapture(cx, pos, buf) {
+    kp := peek_i32(pos, 132)
+    n := genmoves(cx, pos, buf)
+    t := 0
+    for t < n {
+        mv := peek_i32(buf, t * 4)
+        j := (mv >> 8) & 255
+        if peek_u8(pos, j) == 107 {
+            return mv
+        }
+        df := j - kp
+        if df < 0 {
+            df = 0 - df
+        }
+        if df < 2 {
+            return mv
+        }
+        t = t + 1
+    }
+    return 0
+}
+// generated from sunfish.py data tables (public upstream spec) — do not hand-edit
+func setup_tables(tb) {
+    poke_i32(tb, 84, 100)
+    poke_i32(tb, 88, 100)
+    poke_i32(tb, 92, 100)
+    poke_i32(tb, 96, 100)
+    poke_i32(tb, 100, 100)
+    poke_i32(tb, 104, 100)
+    poke_i32(tb, 108, 100)
+    poke_i32(tb, 112, 100)
+    poke_i32(tb, 124, 178)
+    poke_i32(tb, 128, 183)
+    poke_i32(tb, 132, 186)
+    poke_i32(tb, 136, 173)
+    poke_i32(tb, 140, 202)
+    poke_i32(tb, 144, 182)
+    poke_i32(tb, 148, 185)
+    poke_i32(tb, 152, 190)
+    poke_i32(tb, 164, 107)
+    poke_i32(tb, 168, 129)
+    poke_i32(tb, 172, 121)
+    poke_i32(tb, 176, 144)
+    poke_i32(tb, 180, 140)
+    poke_i32(tb, 184, 131)
+    poke_i32(tb, 188, 144)
+    poke_i32(tb, 192, 107)
+    poke_i32(tb, 204, 83)
+    poke_i32(tb, 208, 116)
+    poke_i32(tb, 212, 98)
+    poke_i32(tb, 216, 115)
+    poke_i32(tb, 220, 114)
+    poke_i32(tb, 224, 100)
+    poke_i32(tb, 228, 115)
+    poke_i32(tb, 232, 87)
+    poke_i32(tb, 244, 74)
+    poke_i32(tb, 248, 103)
+    poke_i32(tb, 252, 110)
+    poke_i32(tb, 256, 109)
+    poke_i32(tb, 260, 106)
+    poke_i32(tb, 264, 101)
+    poke_i32(tb, 268, 100)
+    poke_i32(tb, 272, 77)
+    poke_i32(tb, 284, 78)
+    poke_i32(tb, 288, 109)
+    poke_i32(tb, 292, 105)
+    poke_i32(tb, 296, 89)
+    poke_i32(tb, 300, 90)
+    poke_i32(tb, 304, 98)
+    poke_i32(tb, 308, 103)
+    poke_i32(tb, 312, 81)
+    poke_i32(tb, 324, 69)
+    poke_i32(tb, 328, 108)
+    poke_i32(tb, 332, 93)
+    poke_i32(tb, 336, 63)
+    poke_i32(tb, 340, 64)
+    poke_i32(tb, 344, 86)
+    poke_i32(tb, 348, 103)
+    poke_i32(tb, 352, 69)
+    poke_i32(tb, 364, 100)
+    poke_i32(tb, 368, 100)
+    poke_i32(tb, 372, 100)
+    poke_i32(tb, 376, 100)
+    poke_i32(tb, 380, 100)
+    poke_i32(tb, 384, 100)
+    poke_i32(tb, 388, 100)
+    poke_i32(tb, 392, 100)
+    poke_i32(tb, 564, 214)
+    poke_i32(tb, 568, 227)
+    poke_i32(tb, 572, 205)
+    poke_i32(tb, 576, 205)
+    poke_i32(tb, 580, 270)
+    poke_i32(tb, 584, 225)
+    poke_i32(tb, 588, 222)
+    poke_i32(tb, 592, 210)
+    poke_i32(tb, 604, 277)
+    poke_i32(tb, 608, 274)
+    poke_i32(tb, 612, 380)
+    poke_i32(tb, 616, 244)
+    poke_i32(tb, 620, 284)
+    poke_i32(tb, 624, 342)
+    poke_i32(tb, 628, 276)
+    poke_i32(tb, 632, 266)
+    poke_i32(tb, 644, 290)
+    poke_i32(tb, 648, 347)
+    poke_i32(tb, 652, 281)
+    poke_i32(tb, 656, 354)
+    poke_i32(tb, 660, 353)
+    poke_i32(tb, 664, 307)
+    poke_i32(tb, 668, 342)
+    poke_i32(tb, 672, 278)
+    poke_i32(tb, 684, 304)
+    poke_i32(tb, 688, 304)
+    poke_i32(tb, 692, 325)
+    poke_i32(tb, 696, 317)
+    poke_i32(tb, 700, 313)
+    poke_i32(tb, 704, 321)
+    poke_i32(tb, 708, 305)
+    poke_i32(tb, 712, 297)
+    poke_i32(tb, 724, 279)
+    poke_i32(tb, 728, 285)
+    poke_i32(tb, 732, 311)
+    poke_i32(tb, 736, 301)
+    poke_i32(tb, 740, 302)
+    poke_i32(tb, 744, 315)
+    poke_i32(tb, 748, 282)
+    poke_i32(tb, 752, 280)
+    poke_i32(tb, 764, 262)
+    poke_i32(tb, 768, 290)
+    poke_i32(tb, 772, 293)
+    poke_i32(tb, 776, 302)
+    poke_i32(tb, 780, 298)
+    poke_i32(tb, 784, 295)
+    poke_i32(tb, 788, 291)
+    poke_i32(tb, 792, 266)
+    poke_i32(tb, 804, 257)
+    poke_i32(tb, 808, 265)
+    poke_i32(tb, 812, 282)
+    poke_i32(tb, 816, 280)
+    poke_i32(tb, 820, 282)
+    poke_i32(tb, 824, 280)
+    poke_i32(tb, 828, 257)
+    poke_i32(tb, 832, 260)
+    poke_i32(tb, 844, 206)
+    poke_i32(tb, 848, 257)
+    poke_i32(tb, 852, 254)
+    poke_i32(tb, 856, 256)
+    poke_i32(tb, 860, 261)
+    poke_i32(tb, 864, 245)
+    poke_i32(tb, 868, 258)
+    poke_i32(tb, 872, 211)
+    poke_i32(tb, 1044, 261)
+    poke_i32(tb, 1048, 242)
+    poke_i32(tb, 1052, 238)
+    poke_i32(tb, 1056, 244)
+    poke_i32(tb, 1060, 297)
+    poke_i32(tb, 1064, 213)
+    poke_i32(tb, 1068, 283)
+    poke_i32(tb, 1072, 270)
+    poke_i32(tb, 1084, 309)
+    poke_i32(tb, 1088, 340)
+    poke_i32(tb, 1092, 355)
+    poke_i32(tb, 1096, 278)
+    poke_i32(tb, 1100, 281)
+    poke_i32(tb, 1104, 351)
+    poke_i32(tb, 1108, 322)
+    poke_i32(tb, 1112, 298)
+    poke_i32(tb, 1124, 311)
+    poke_i32(tb, 1128, 359)
+    poke_i32(tb, 1132, 288)
+    poke_i32(tb, 1136, 361)
+    poke_i32(tb, 1140, 372)
+    poke_i32(tb, 1144, 310)
+    poke_i32(tb, 1148, 348)
+    poke_i32(tb, 1152, 306)
+    poke_i32(tb, 1164, 345)
+    poke_i32(tb, 1168, 337)
+    poke_i32(tb, 1172, 340)
+    poke_i32(tb, 1176, 354)
+    poke_i32(tb, 1180, 346)
+    poke_i32(tb, 1184, 345)
+    poke_i32(tb, 1188, 335)
+    poke_i32(tb, 1192, 330)
+    poke_i32(tb, 1204, 333)
+    poke_i32(tb, 1208, 330)
+    poke_i32(tb, 1212, 337)
+    poke_i32(tb, 1216, 343)
+    poke_i32(tb, 1220, 337)
+    poke_i32(tb, 1224, 336)
+    poke_i32(tb, 1228, 320)
+    poke_i32(tb, 1232, 327)
+    poke_i32(tb, 1244, 334)
+    poke_i32(tb, 1248, 345)
+    poke_i32(tb, 1252, 344)
+    poke_i32(tb, 1256, 335)
+    poke_i32(tb, 1260, 328)
+    poke_i32(tb, 1264, 345)
+    poke_i32(tb, 1268, 340)
+    poke_i32(tb, 1272, 335)
+    poke_i32(tb, 1284, 339)
+    poke_i32(tb, 1288, 340)
+    poke_i32(tb, 1292, 331)
+    poke_i32(tb, 1296, 326)
+    poke_i32(tb, 1300, 327)
+    poke_i32(tb, 1304, 326)
+    poke_i32(tb, 1308, 340)
+    poke_i32(tb, 1312, 336)
+    poke_i32(tb, 1324, 313)
+    poke_i32(tb, 1328, 322)
+    poke_i32(tb, 1332, 305)
+    poke_i32(tb, 1336, 308)
+    poke_i32(tb, 1340, 306)
+    poke_i32(tb, 1344, 305)
+    poke_i32(tb, 1348, 310)
+    poke_i32(tb, 1352, 310)
+    poke_i32(tb, 1524, 514)
+    poke_i32(tb, 1528, 508)
+    poke_i32(tb, 1532, 512)
+    poke_i32(tb, 1536, 483)
+    poke_i32(tb, 1540, 516)
+    poke_i32(tb, 1544, 512)
+    poke_i32(tb, 1548, 535)
+    poke_i32(tb, 1552, 529)
+    poke_i32(tb, 1564, 534)
+    poke_i32(tb, 1568, 508)
+    poke_i32(tb, 1572, 535)
+    poke_i32(tb, 1576, 546)
+    poke_i32(tb, 1580, 534)
+    poke_i32(tb, 1584, 541)
+    poke_i32(tb, 1588, 513)
+    poke_i32(tb, 1592, 539)
+    poke_i32(tb, 1604, 498)
+    poke_i32(tb, 1608, 514)
+    poke_i32(tb, 1612, 507)
+    poke_i32(tb, 1616, 512)
+    poke_i32(tb, 1620, 524)
+    poke_i32(tb, 1624, 506)
+    poke_i32(tb, 1628, 504)
+    poke_i32(tb, 1632, 494)
+    poke_i32(tb, 1644, 479)
+    poke_i32(tb, 1648, 484)
+    poke_i32(tb, 1652, 495)
+    poke_i32(tb, 1656, 492)
+    poke_i32(tb, 1660, 497)
+    poke_i32(tb, 1664, 475)
+    poke_i32(tb, 1668, 470)
+    poke_i32(tb, 1672, 473)
+    poke_i32(tb, 1684, 451)
+    poke_i32(tb, 1688, 444)
+    poke_i32(tb, 1692, 463)
+    poke_i32(tb, 1696, 458)
+    poke_i32(tb, 1700, 466)
+    poke_i32(tb, 1704, 450)
+    poke_i32(tb, 1708, 433)
+    poke_i32(tb, 1712, 449)
+    poke_i32(tb, 1724, 437)
+    poke_i32(tb, 1728, 451)
+    poke_i32(tb, 1732, 437)
+    poke_i32(tb, 1736, 454)
+    poke_i32(tb, 1740, 454)
+    poke_i32(tb, 1744, 444)
+    poke_i32(tb, 1748, 453)
+    poke_i32(tb, 1752, 433)
+    poke_i32(tb, 1764, 426)
+    poke_i32(tb, 1768, 441)
+    poke_i32(tb, 1772, 448)
+    poke_i32(tb, 1776, 453)
+    poke_i32(tb, 1780, 450)
+    poke_i32(tb, 1784, 436)
+    poke_i32(tb, 1788, 435)
+    poke_i32(tb, 1792, 426)
+    poke_i32(tb, 1804, 449)
+    poke_i32(tb, 1808, 455)
+    poke_i32(tb, 1812, 461)
+    poke_i32(tb, 1816, 484)
+    poke_i32(tb, 1820, 477)
+    poke_i32(tb, 1824, 461)
+    poke_i32(tb, 1828, 448)
+    poke_i32(tb, 1832, 447)
+    poke_i32(tb, 2004, 935)
+    poke_i32(tb, 2008, 930)
+    poke_i32(tb, 2012, 921)
+    poke_i32(tb, 2016, 825)
+    poke_i32(tb, 2020, 998)
+    poke_i32(tb, 2024, 953)
+    poke_i32(tb, 2028, 1017)
+    poke_i32(tb, 2032, 955)
+    poke_i32(tb, 2044, 943)
+    poke_i32(tb, 2048, 961)
+    poke_i32(tb, 2052, 989)
+    poke_i32(tb, 2056, 919)
+    poke_i32(tb, 2060, 949)
+    poke_i32(tb, 2064, 1005)
+    poke_i32(tb, 2068, 986)
+    poke_i32(tb, 2072, 953)
+    poke_i32(tb, 2084, 927)
+    poke_i32(tb, 2088, 972)
+    poke_i32(tb, 2092, 961)
+    poke_i32(tb, 2096, 989)
+    poke_i32(tb, 2100, 1001)
+    poke_i32(tb, 2104, 992)
+    poke_i32(tb, 2108, 972)
+    poke_i32(tb, 2112, 931)
+    poke_i32(tb, 2124, 930)
+    poke_i32(tb, 2128, 913)
+    poke_i32(tb, 2132, 951)
+    poke_i32(tb, 2136, 946)
+    poke_i32(tb, 2140, 954)
+    poke_i32(tb, 2144, 949)
+    poke_i32(tb, 2148, 916)
+    poke_i32(tb, 2152, 923)
+    poke_i32(tb, 2164, 915)
+    poke_i32(tb, 2168, 914)
+    poke_i32(tb, 2172, 927)
+    poke_i32(tb, 2176, 924)
+    poke_i32(tb, 2180, 928)
+    poke_i32(tb, 2184, 919)
+    poke_i32(tb, 2188, 909)
+    poke_i32(tb, 2192, 907)
+    poke_i32(tb, 2204, 899)
+    poke_i32(tb, 2208, 923)
+    poke_i32(tb, 2212, 916)
+    poke_i32(tb, 2216, 918)
+    poke_i32(tb, 2220, 913)
+    poke_i32(tb, 2224, 918)
+    poke_i32(tb, 2228, 913)
+    poke_i32(tb, 2232, 902)
+    poke_i32(tb, 2244, 893)
+    poke_i32(tb, 2248, 911)
+    poke_i32(tb, 2252, 929)
+    poke_i32(tb, 2256, 910)
+    poke_i32(tb, 2260, 914)
+    poke_i32(tb, 2264, 914)
+    poke_i32(tb, 2268, 908)
+    poke_i32(tb, 2272, 891)
+    poke_i32(tb, 2284, 890)
+    poke_i32(tb, 2288, 899)
+    poke_i32(tb, 2292, 898)
+    poke_i32(tb, 2296, 916)
+    poke_i32(tb, 2300, 898)
+    poke_i32(tb, 2304, 893)
+    poke_i32(tb, 2308, 895)
+    poke_i32(tb, 2312, 887)
+    poke_i32(tb, 2484, 60004)
+    poke_i32(tb, 2488, 60054)
+    poke_i32(tb, 2492, 60047)
+    poke_i32(tb, 2496, 59901)
+    poke_i32(tb, 2500, 59901)
+    poke_i32(tb, 2504, 60060)
+    poke_i32(tb, 2508, 60083)
+    poke_i32(tb, 2512, 59938)
+    poke_i32(tb, 2524, 59968)
+    poke_i32(tb, 2528, 60010)
+    poke_i32(tb, 2532, 60055)
+    poke_i32(tb, 2536, 60056)
+    poke_i32(tb, 2540, 60056)
+    poke_i32(tb, 2544, 60055)
+    poke_i32(tb, 2548, 60010)
+    poke_i32(tb, 2552, 60003)
+    poke_i32(tb, 2564, 59938)
+    poke_i32(tb, 2568, 60012)
+    poke_i32(tb, 2572, 59943)
+    poke_i32(tb, 2576, 60044)
+    poke_i32(tb, 2580, 59933)
+    poke_i32(tb, 2584, 60028)
+    poke_i32(tb, 2588, 60037)
+    poke_i32(tb, 2592, 59969)
+    poke_i32(tb, 2604, 59945)
+    poke_i32(tb, 2608, 60050)
+    poke_i32(tb, 2612, 60011)
+    poke_i32(tb, 2616, 59996)
+    poke_i32(tb, 2620, 59981)
+    poke_i32(tb, 2624, 60013)
+    poke_i32(tb, 2628, 60000)
+    poke_i32(tb, 2632, 59951)
+    poke_i32(tb, 2644, 59945)
+    poke_i32(tb, 2648, 59957)
+    poke_i32(tb, 2652, 59948)
+    poke_i32(tb, 2656, 59972)
+    poke_i32(tb, 2660, 59949)
+    poke_i32(tb, 2664, 59953)
+    poke_i32(tb, 2668, 59992)
+    poke_i32(tb, 2672, 59950)
+    poke_i32(tb, 2684, 59953)
+    poke_i32(tb, 2688, 59958)
+    poke_i32(tb, 2692, 59957)
+    poke_i32(tb, 2696, 59921)
+    poke_i32(tb, 2700, 59936)
+    poke_i32(tb, 2704, 59968)
+    poke_i32(tb, 2708, 59971)
+    poke_i32(tb, 2712, 59968)
+    poke_i32(tb, 2724, 59996)
+    poke_i32(tb, 2728, 60003)
+    poke_i32(tb, 2732, 59986)
+    poke_i32(tb, 2736, 59950)
+    poke_i32(tb, 2740, 59943)
+    poke_i32(tb, 2744, 59982)
+    poke_i32(tb, 2748, 60013)
+    poke_i32(tb, 2752, 60004)
+    poke_i32(tb, 2764, 60017)
+    poke_i32(tb, 2768, 60030)
+    poke_i32(tb, 2772, 59997)
+    poke_i32(tb, 2776, 59986)
+    poke_i32(tb, 2780, 60006)
+    poke_i32(tb, 2784, 59999)
+    poke_i32(tb, 2788, 60040)
+    poke_i32(tb, 2792, 60018)
+    poke_i32(tb, 2880, 59870)
+    poke_i32(tb, 2884, 59890)
+    poke_i32(tb, 2888, 59910)
+    poke_i32(tb, 2892, 59930)
+    poke_i32(tb, 2896, 59950)
+    poke_i32(tb, 2900, 59950)
+    poke_i32(tb, 2904, 59930)
+    poke_i32(tb, 2908, 59910)
+    poke_i32(tb, 2912, 59890)
+    poke_i32(tb, 2916, 59870)
+    poke_i32(tb, 2920, 59890)
+    poke_i32(tb, 2924, 59910)
+    poke_i32(tb, 2928, 59930)
+    poke_i32(tb, 2932, 59950)
+    poke_i32(tb, 2936, 59970)
+    poke_i32(tb, 2940, 59970)
+    poke_i32(tb, 2944, 59950)
+    poke_i32(tb, 2948, 59930)
+    poke_i32(tb, 2952, 59910)
+    poke_i32(tb, 2956, 59890)
+    poke_i32(tb, 2960, 59910)
+    poke_i32(tb, 2964, 59930)
+    poke_i32(tb, 2968, 59950)
+    poke_i32(tb, 2972, 59970)
+    poke_i32(tb, 2976, 59990)
+    poke_i32(tb, 2980, 59990)
+    poke_i32(tb, 2984, 59970)
+    poke_i32(tb, 2988, 59950)
+    poke_i32(tb, 2992, 59930)
+    poke_i32(tb, 2996, 59910)
+    poke_i32(tb, 3000, 59930)
+    poke_i32(tb, 3004, 59950)
+    poke_i32(tb, 3008, 59970)
+    poke_i32(tb, 3012, 59990)
+    poke_i32(tb, 3016, 60010)
+    poke_i32(tb, 3020, 60010)
+    poke_i32(tb, 3024, 59990)
+    poke_i32(tb, 3028, 59970)
+    poke_i32(tb, 3032, 59950)
+    poke_i32(tb, 3036, 59930)
+    poke_i32(tb, 3040, 59950)
+    poke_i32(tb, 3044, 59970)
+    poke_i32(tb, 3048, 59990)
+    poke_i32(tb, 3052, 60010)
+    poke_i32(tb, 3056, 60030)
+    poke_i32(tb, 3060, 60030)
+    poke_i32(tb, 3064, 60010)
+    poke_i32(tb, 3068, 59990)
+    poke_i32(tb, 3072, 59970)
+    poke_i32(tb, 3076, 59950)
+    poke_i32(tb, 3080, 59970)
+    poke_i32(tb, 3084, 59990)
+    poke_i32(tb, 3088, 60010)
+    poke_i32(tb, 3092, 60030)
+    poke_i32(tb, 3096, 60050)
+    poke_i32(tb, 3100, 60050)
+    poke_i32(tb, 3104, 60030)
+    poke_i32(tb, 3108, 60010)
+    poke_i32(tb, 3112, 59990)
+    poke_i32(tb, 3116, 59970)
+    poke_i32(tb, 3120, 59970)
+    poke_i32(tb, 3124, 59990)
+    poke_i32(tb, 3128, 60010)
+    poke_i32(tb, 3132, 60030)
+    poke_i32(tb, 3136, 60050)
+    poke_i32(tb, 3140, 60050)
+    poke_i32(tb, 3144, 60030)
+    poke_i32(tb, 3148, 60010)
+    poke_i32(tb, 3152, 59990)
+    poke_i32(tb, 3156, 59970)
+    poke_i32(tb, 3160, 59950)
+    poke_i32(tb, 3164, 59970)
+    poke_i32(tb, 3168, 59990)
+    poke_i32(tb, 3172, 60010)
+    poke_i32(tb, 3176, 60030)
+    poke_i32(tb, 3180, 60030)
+    poke_i32(tb, 3184, 60010)
+    poke_i32(tb, 3188, 59990)
+    poke_i32(tb, 3192, 59970)
+    poke_i32(tb, 3196, 59950)
+    poke_i32(tb, 3200, 59930)
+    poke_i32(tb, 3204, 59950)
+    poke_i32(tb, 3208, 59970)
+    poke_i32(tb, 3212, 59990)
+    poke_i32(tb, 3216, 60010)
+    poke_i32(tb, 3220, 60010)
+    poke_i32(tb, 3224, 59990)
+    poke_i32(tb, 3228, 59970)
+    poke_i32(tb, 3232, 59950)
+    poke_i32(tb, 3236, 59930)
+    poke_i32(tb, 3240, 59910)
+    poke_i32(tb, 3244, 59930)
+    poke_i32(tb, 3248, 59950)
+    poke_i32(tb, 3252, 59970)
+    poke_i32(tb, 3256, 59990)
+    poke_i32(tb, 3260, 59990)
+    poke_i32(tb, 3264, 59970)
+    poke_i32(tb, 3268, 59950)
+    poke_i32(tb, 3272, 59930)
+    poke_i32(tb, 3276, 59910)
+    poke_i32(tb, 3280, 59890)
+    poke_i32(tb, 3284, 59910)
+    poke_i32(tb, 3288, 59930)
+    poke_i32(tb, 3292, 59950)
+    poke_i32(tb, 3296, 59970)
+    poke_i32(tb, 3300, 59970)
+    poke_i32(tb, 3304, 59950)
+    poke_i32(tb, 3308, 59930)
+    poke_i32(tb, 3312, 59910)
+    poke_i32(tb, 3316, 59890)
+    poke_i32(tb, 3320, 59870)
+    poke_i32(tb, 3324, 59890)
+    poke_i32(tb, 3328, 59910)
+    poke_i32(tb, 3332, 59930)
+    poke_i32(tb, 3336, 59950)
+    poke_i32(tb, 3340, 59950)
+    poke_i32(tb, 3344, 59930)
+    poke_i32(tb, 3348, 59910)
+    poke_i32(tb, 3352, 59890)
+    poke_i32(tb, 3356, 59870)
+    poke_i32(tb, 3360, -10)
+    poke_i32(tb, 3364, -20)
+    poke_i32(tb, 3368, -11)
+    poke_i32(tb, 3372, -9)
+    poke_i32(tb, 3376, -19)
+    poke_i32(tb, 3380, -8)
+    poke_i32(tb, 3384, 12)
+    poke_i32(tb, 3388, 21)
+    poke_i32(tb, 3392, 19)
+    poke_i32(tb, 3396, 8)
+    poke_i32(tb, 3400, -12)
+    poke_i32(tb, 3404, -21)
+    poke_i32(tb, 3408, -9)
+    poke_i32(tb, 3412, 11)
+    poke_i32(tb, 3416, 9)
+    poke_i32(tb, 3420, -11)
+    poke_i32(tb, 3424, -10)
+    poke_i32(tb, 3428, 1)
+    poke_i32(tb, 3432, 10)
+    poke_i32(tb, 3436, -1)
+    poke_i32(tb, 3440, -10)
+    poke_i32(tb, 3444, 1)
+    poke_i32(tb, 3448, 10)
+    poke_i32(tb, 3452, -1)
+    poke_i32(tb, 3456, -9)
+    poke_i32(tb, 3460, 11)
+    poke_i32(tb, 3464, 9)
+    poke_i32(tb, 3468, -11)
+    poke_i32(tb, 3472, -10)
+    poke_i32(tb, 3476, 1)
+    poke_i32(tb, 3480, 10)
+    poke_i32(tb, 3484, -1)
+    poke_i32(tb, 3488, -9)
+    poke_i32(tb, 3492, 11)
+    poke_i32(tb, 3496, 9)
+    poke_i32(tb, 3500, -11)
+}
+
+// rot table at tb+4096: swapcase for letters, identity otherwise
+func setup_rottab(tb) {
+    k := 0
+    for k < 256 {
+        v := k
+        if k >= 65 && k <= 90 {
+            v = k + 32
+        }
+        if k >= 97 && k <= 122 {
+            v = k - 32
+        }
+        poke_u8(tb, 4096 + k, v)
+        k = k + 1
+    }
+}
+
+// byte classes at tb+6400; dir offset i32 table at tb+6656 (per ascii char); dir count at tb+7424
+func setup_class(tb) {
+    k := 0
+    for k < 256 {
+        v := 0
+        if k == 32 || k == 10 {
+            v = 2
+        }
+        if k >= 65 && k <= 90 {
+            v = 1
+        }
+        if k >= 97 && k <= 122 {
+            v = 4
+        }
+        poke_u8(tb, 6400 + k, v)
+        k = k + 1
+    }
+    poke_i32(tb, 6656 + 80 * 4, 3360)
+    poke_i32(tb, 6656 + 78 * 4, 3376)
+    poke_i32(tb, 6656 + 66 * 4, 3408)
+    poke_i32(tb, 6656 + 82 * 4, 3424)
+    poke_i32(tb, 6656 + 81 * 4, 3440)
+    poke_i32(tb, 6656 + 75 * 4, 3472)
+    k = 0
+    for k < 128 {
+        poke_u8(tb, 7424 + k, 4)
+        k = k + 1
+    }
+    poke_u8(tb, 7424 + 78, 8)
+    poke_u8(tb, 7424 + 81, 8)
+    poke_u8(tb, 7424 + 75, 8)
+}
+
+// heavy table at tb+8192: 1 for uppercase RBNQ. pstbase i32 at tb+8448: piecenum*480 per char
+func setup_heavy(tb) {
+    poke_u8(tb, 8192 + 82, 1)
+    poke_u8(tb, 8192 + 66, 1)
+    poke_u8(tb, 8192 + 78, 1)
+    poke_u8(tb, 8192 + 81, 1)
+    k := 0
+    for k < 128 {
+        poke_i32(tb, 8448 + k * 4, 0)
+        k = k + 1
+    }
+    poke_i32(tb, 8448 + 80 * 4, 0)
+    poke_i32(tb, 8448 + 78 * 4, 480)
+    poke_i32(tb, 8448 + 66 * 4, 960)
+    poke_i32(tb, 8448 + 82 * 4, 1440)
+    poke_i32(tb, 8448 + 81 * 4, 1920)
+    poke_i32(tb, 8448 + 75 * 4, 2400)
+}
+func initpos(pos) {
+    k := 0
+    for k < 120 {
+        poke_u8(pos, k, 32)
+        k = k + 1
+    }
+    k = 0
+    for k < 120 {
+        if (k + 1) % 10 == 0 {
+            poke_u8(pos, k, 10)
+        }
+        k = k + 1
+    }
+    // row 2 (idx 21-28): rnbqkbnr lowercase
+    poke_u8(pos, 21, 114)
+    poke_u8(pos, 22, 110)
+    poke_u8(pos, 23, 98)
+    poke_u8(pos, 24, 113)
+    poke_u8(pos, 25, 107)
+    poke_u8(pos, 26, 98)
+    poke_u8(pos, 27, 110)
+    poke_u8(pos, 28, 114)
+    // row 3 (31-38): pawns lowercase
+    f := 0
+    for f < 8 {
+        poke_u8(pos, 31 + f, 112)
+        poke_u8(pos, 81 + f, 80)
+        f = f + 1
+    }
+    // rows 4-7 dots
+    r := 0
+    for r < 4 {
+        f = 0
+        for f < 8 {
+            poke_u8(pos, 41 + r * 10 + f, 46)
+            f = f + 1
+        }
+        r = r + 1
+    }
+    // row 9 (91-98): RNBQKBNR uppercase
+    poke_u8(pos, 91, 82)
+    poke_u8(pos, 92, 78)
+    poke_u8(pos, 93, 66)
+    poke_u8(pos, 94, 81)
+    poke_u8(pos, 95, 75)
+    poke_u8(pos, 96, 66)
+    poke_u8(pos, 97, 78)
+    poke_u8(pos, 98, 82)
+    poke_i32(pos, 120, 0)
+    poke_u8(pos, 124, 1)
+    poke_u8(pos, 125, 1)
+    poke_u8(pos, 126, 1)
+    poke_u8(pos, 127, 1)
+    poke_i32(pos, 128, 0)
+    poke_i32(pos, 132, 0)
+    poke_u8(pos, 136, 1)
+}
+
+func parsesq(c1, c2) {
+    return 91 + (c1 - 97) - 10 * (c2 - 49)
+}
+
+// exact sunfish-2026 MTD-bi bound() and driver
+// MATE_LOWER = 47923, MATE_UPPER = 69290, QS=36, QS_A=180, LMR=70, ER=15, NULL_MARGIN=-200
+// seq entry i64: low 24 bits = move (i + j*256 + prom*65536), high bits = (val+200000); null entry = 0
+
+func ceilingval(depth, v, sc) {
+    if depth > 4 || v >= 47923 {
+        return 69290
+    }
+    dm := depth - 1
+    if dm < 0 {
+        dm = 0
+    }
+    return sc + v + dm * 180
+}
+
+func hasheavy(pos) {
+    k := 0
+    for k < 120 {
+        c := peek_u8(pos, k)
+        if c == 82 || c == 66 || c == 78 || c == 81 {
+            return 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// entry ordering: descending by (val, i, j, prom) — return 1 if ea strictly before eb
+func entbefore(ea, eb) {
+    va := ea / 16777216
+    vb := eb / 16777216
+    if va != vb {
+        if va > vb {
+            return 1
+        }
+        return 0
+    }
+    ma := ea % 16777216
+    mb := eb % 16777216
+    ia := ma % 256
+    ib := mb % 256
+    if ia != ib {
+        if ia > ib {
+            return 1
+        }
+        return 0
+    }
+    ja := (ma / 256) % 256
+    jb := (mb / 256) % 256
+    if ja != jb {
+        if ja > jb {
+            return 1
+        }
+        return 0
+    }
+    pa := ma / 65536
+    pb := mb / 65536
+    if pa > pb {
+        return 1
+    }
+    return 0
+}
+
+func bound(cx, pos, gamma, depth, root, ply) {
+    nd := peek_i64(cx, 40)
+    poke_i64(cx, 40, nd + 1)
+    if depth < 0 {
+        depth = 0
+    }
+    sc := peek_i32(pos, 120)
+    if sc <= -47923 {
+        return -69290
+    }
+    ts := peek_i64(cx, 16)
+    pool := peek_i64(cx, 8)
+    mvpool := peek_i64(cx, 96)
+    skpool := peek_i64(cx, 104)
+    child := pool + (ply + 1) * 160
+    tm := peek_i64(cx, 24)
+    h := hashpos(pos)
+    tslot := -1
+    if root == 0 {
+        sr := tsprobeh(cx, pos, depth, 1, h)
+        if sr >= 0 {
+            b0 := ts + sr * 160
+            el := peek_i32(b0, 12)
+            eu := peek_i32(b0, 16)
+            if el >= gamma {
+                return el
+            }
+            if eu < gamma {
+                return eu
+            }
+            tslot = sr
+        } else {
+            tslot = 0 - sr - 2
+        }
+        if depth > 0 {
+            if hsprobeh(cx, pos, h) == 1 {
+                return 0
+            }
+        }
+    }
+    killer := 0
+    tms := tmprobeh(cx, pos, 0, h)
+    if tms >= 0 {
+        killer = peek_i32(tm + tms * 160, 12)
+    }
+    abssc := sc
+    if abssc < 0 {
+        abssc = 0 - abssc
+    }
+    calm := 0
+    if abssc < 750 {
+        if peek_u8(pos, 136) == 1 {
+            calm = 1
+        }
+    }
+    guard := 0
+    if root == 0 && calm == 1 {
+        guard = 1
+    }
+    t := sc - 200
+    nmr := 0
+    if calm == 1 && depth >= 6 {
+        nullrotate(cx, pos, child)
+        rn := bound(cx, child, 1 - t, depth - 7, 0, ply + 1)
+        rn = 0 - rn
+        if rn >= t {
+            nmr = 1
+        }
+    }
+    seq := skpool + ply * 2048
+    mvbuf := mvpool + ply * 1024
+    nseq := 0
+    if depth == 0 {
+        nseq = 1
+    } else {
+        if depth > 2 && depth < 6 && guard == 1 {
+            nseq = 1
+        }
+    }
+    if nseq == 1 {
+        poke_i64(seq, 0, 0)
+    }
+    if killer != 0 {
+        kv := value(cx, pos, killer)
+        if kv >= 36 || depth != 0 {
+            if ceilingval(depth, kv, sc) >= gamma {
+                ki := killer & 255
+                kj := (killer >> 8) & 255
+                kp2 := (killer >> 16) & 255
+                poke_i64(seq, nseq * 8, (kv + 200000) * 2097152 + ki * 16384 + kj * 128 + kp2)
+                nseq = nseq + 1
+            }
+        }
+    }
+    // real moves: append entries then insertion-sort the tail descending
+    firstreal := nseq
+    nm := genmoves(cx, pos, mvbuf)
+    m := 0
+    for m < nm {
+        mv2 := peek_i32(mvbuf, m * 4)
+        v := value(cx, pos, mv2)
+        if v >= 36 || depth != 0 {
+            vi := mv2 & 255
+            vj := (mv2 >> 8) & 255
+            vp := (mv2 >> 16) & 255
+            poke_i64(seq, nseq * 8, (v + 200000) * 2097152 + vi * 16384 + vj * 128 + vp)
+            nseq = nseq + 1
+        }
+        m = m + 1
+    }
+    // fold — lazy selection: scan for max each step, swap into frontier; exact descending order
+    best := -69290
+    live := 0
+    x := 0
+    frontier := firstreal
+    for x < nseq {
+        if x >= firstreal {
+            // select max from frontier..nseq-1
+            bi := frontier
+            bk := peek_i64(seq, frontier * 8)
+            s5 := frontier + 1
+            for s5 < nseq {
+                kv5 := peek_i64(seq, s5 * 8)
+                if kv5 > bk {
+                    bk = kv5
+                    bi = s5
+                }
+                s5 = s5 + 1
+            }
+            if bi != frontier {
+                tmp5 := peek_i64(seq, frontier * 8)
+                poke_i64(seq, frontier * 8, bk)
+                poke_i64(seq, bi * 8, tmp5)
+            }
+            ent := peek_i64(seq, frontier * 8)
+            frontier = frontier + 1
+        } else {
+            ent := peek_i64(seq, x * 8)
+        }
+        fi := (ent >> 14) & 127
+        fj := (ent >> 7) & 127
+        fp := ent & 127
+        mv := fi + fj * 256 + fp * 65536
+        val := (ent >> 21) - 200000
+        if ent == 0 {
+            mv = 0
+        }
+        score := 0
+        stopnow := 0
+        if ent == 0 {
+            if depth == 0 {
+                score = sc
+            } else {
+                cap2 := sc + 15
+                if cap2 >= gamma {
+                    nullrotate(cx, pos, child)
+                    r2 := bound(cx, child, 1 - gamma, depth - 4, 0, ply + 1)
+                    score = 0 - r2
+                    if score > cap2 {
+                        score = cap2
+                    }
+                    if score >= gamma {
+                        proof := kingcapture(cx, pos, mvbuf)
+                        if proof != 0 {
+                            mv = proof
+                            score = 69290
+                            live = 1
+                        }
+                    }
+                } else {
+                    score = cap2
+                }
+            }
+        } else {
+            if val >= 47923 {
+                score = 69290
+                live = 1
+            } else {
+                cap3 := ceilingval(depth, val, sc)
+                if cap3 < gamma {
+                    if cap3 > best {
+                        best = cap3
+                    }
+                    x = nseq + 1
+                    stopnow = 1
+                } else {
+                    mdepth := depth - 1
+                    if guard == 1 && depth >= 7 && val < 70 {
+                        mdepth = mdepth - 1
+                    }
+                    if nmr == 1 {
+                        mdepth = mdepth - 1
+                    }
+                    applymove(cx, pos, mv, child)
+                    r3 := bound(cx, child, 1 - gamma, mdepth, 0, ply + 1)
+                    score = 0 - r3
+                    if score > cap3 {
+                        score = cap3
+                    }
+                    if score > -69290 {
+                        live = 1
+                    }
+                }
+            }
+        }
+        if stopnow == 0 {
+            if x <= nseq {
+                if score > best {
+                    best = score
+                }
+                if best >= gamma {
+                    if mv != 0 && depth != 0 {
+                        s2 := tmprobeh(cx, pos, 1, h)
+                        poke_i32(tm + s2 * 160, 12, mv)
+                    }
+                    x = nseq + 1
+                }
+            }
+        }
+        x = x + 1
+    }
+    // terminality
+    if depth != 0 && live == 0 {
+        allcap := 1
+        nm2 := genmoves(cx, pos, mvbuf)
+        bufb := mvpool + (ply + 1) * 1024
+        t2 := 0
+        for t2 < nm2 {
+            mv3 := peek_i32(mvbuf, t2 * 4)
+            applymove(cx, pos, mv3, child)
+            if kingcapture(cx, child, bufb) == 0 {
+                allcap = 0
+                t2 = nm2 + 1
+            }
+            t2 = t2 + 1
+        }
+        if allcap == 1 {
+            mate := -47923 - depth * 15
+            if 1 - 69290 > mate {
+                mate = 1 - 69290
+            }
+            nullrotate(cx, pos, child)
+            if kingcapture(cx, child, bufb) != 0 {
+                best = mate
+            } else {
+                best = 0
+            }
+        }
+    }
+    if root == 0 {
+        b9 := ts + tslot * 160
+        if best >= gamma {
+            poke_i32(b9, 12, best)
+        } else {
+            poke_i32(b9, 16, best)
+        }
+    }
+    return best
+}
+// driver: iterative deepening + trace output, exact sunfish search() semantics
+
+func pymod10(x) {
+    r := x % 10
+    if r < 0 {
+        r = r + 10
+    }
+    return r
+}
+
+// render square idx into out (2 bytes): python render(i) exact
+func rendsq(idx, out) {
+    x := idx - 91
+    f := pymod10(x)
+    fl := (x - f) / 10
+    poke_u8(out, 0, 97 + f)
+    poke_u8(out, 1, 48 + 1 - fl)
+}
+
+// render move into out buffer (nul-terminated), unrotating if black view (hlen even)
+// returns nothing; out gets e.g. "b1c3" or "a7a8q"
+func rendmove(mv, hlen, out) {
+    i := mv % 256
+    j := (mv / 256) % 256
+    prom := mv / 65536
+    if hlen % 2 == 0 {
+        i = 119 - i
+        j = 119 - j
+    }
+    rendsq(i, out)
+    rendsq(j, out + 2)
+    if prom != 0 {
+        poke_u8(out, 4, prom + 32)
+        poke_u8(out, 5, 0)
+    } else {
+        poke_u8(out, 4, 0)
+    }
+}
+
+func pfloor2(v) {
+    r := v / 2
+    if v < 0 {
+        if v % 2 != 0 {
+            r = r - 1
+        }
+    }
+    return r
+}
+
+func memset0(p, bytes) {
+    k := 0
+    words := bytes / 8
+    for k < words {
+        poke_i64(p, k * 8, 0)
+        k = k + 1
+    }
+}
+
+// run one search: iterative deepening 1..targetdepth, printing every probe step
+func gosearch(cx, targetdepth) {
+    hist := peek_i64(cx, 48)
+    hlen := peek_i64(cx, 56)
+    rootpos := hist + (hlen - 1) * 160
+    // clear tp_score: bump generation; occasionally re-memset for virgin supply
+    gen := peek_i64(cx, 72)
+    poke_i64(cx, 72, gen + 1)
+
+    // rebuild history set
+    hs := peek_i64(cx, 32)
+    memset0(hs, 1310720)
+    hi := 0
+    for hi < hlen {
+        hsinsert(cx, hist + hi * 160)
+        hi = hi + 1
+    }
+    // king table selection
+    haswq := 0
+    hasbq := 0
+    k := 0
+    for k < 120 {
+        cc := peek_u8(rootpos, k)
+        if cc == 81 {
+            haswq = 1
+        }
+        if cc == 113 {
+            hasbq = 1
+        }
+        k = k + 1
+    }
+    useend := 1
+    if haswq == 1 && hasbq == 1 {
+        useend = 0
+    }
+    poke_i64(cx, 64, useend)
+    // reset nodes
+    poke_i64(cx, 40, 0)
+    gamma := 0
+    depth := 1
+    sqbuf := alloc(16)
+    for depth <= targetdepth {
+        lower := 1 - 69290
+        upper := 69290
+        for lower < upper - 15 {
+            score := bound(cx, rootpos, gamma, depth, 1, 0)
+            if score >= gamma {
+                lower = score
+            }
+            if score < gamma {
+                upper = score
+            }
+            kmv := tmget(cx, rootpos)
+            nodes := peek_i64(cx, 40)
+            if kmv == 0 {
+                println("info string", depth, gamma, score, "-", nodes)
+            } else {
+                rendmove(kmv, hlen, sqbuf)
+                println("info string", depth, gamma, score, ptr_str(sqbuf), nodes)
+            }
+            gamma = pfloor2(lower + upper + 1)
+        }
+        depth = depth + 1
+    }
+    // bestmove: from last tp_move
+    kmv2 := tmget(cx, rootpos)
+    if kmv2 == 0 {
+        println("bestmove", "-")
+    } else {
+        rendmove(kmv2, hlen, sqbuf)
+        println("bestmove", ptr_str(sqbuf))
+    }
+    flush()
+}

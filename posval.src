@@ -1,0 +1,200 @@
+// value() and move application — exact sunfish semantics
+
+func value(cx, pos, mv) {
+    tb := peek_i64(cx, 0)
+    useend := peek_i64(cx, 64)
+    i := mv & 255
+    j := (mv >> 8) & 255
+    prom := mv >> 16
+    p := peek_u8(pos, i)
+    q := peek_u8(pos, j)
+    score := pstval(tb, useend, p, j) - pstval(tb, useend, p, i)
+    if islowerpiece(q) == 1 {
+        score = score + pstval(tb, useend, toupper(q), 119 - j)
+    }
+    kp := peek_i32(pos, 132)
+    df := j - kp
+    if df < 0 {
+        df = 0 - df
+    }
+    if df < 2 {
+        score = score + pstval(tb, useend, 75, 119 - j)
+    }
+    if p == 75 {
+        dd := i - j
+        if dd < 0 {
+            dd = 0 - dd
+        }
+        if dd == 2 {
+            score = score + pstval(tb, useend, 82, (i + j) / 2)
+            corner := 98
+            if j < i {
+                corner = 91
+            }
+            score = score - pstval(tb, useend, 82, corner)
+        }
+    }
+    if p == 80 {
+        if j >= 21 && j <= 28 {
+            score = score + pstval(tb, useend, prom, j) - pstval(tb, useend, 80, j)
+        }
+        ep := peek_i32(pos, 128)
+        if j == ep {
+            score = score + pstval(tb, useend, 80, 119 - (j + 10))
+        }
+    }
+    return score
+}
+
+// rotate board bytes in place (reverse + swapcase), then fix scalar fields
+// expects pre-rotation values already in dst; swaps wc<->bc, negates score, rotates ep/kp (nullmove zeroes them)
+func rotatepos(dst, nullmove, rt) {
+    heavy := 0
+    row := 20
+    for row < 60 {
+        cc := 1
+        for cc < 9 {
+            a := row + cc
+            b := 119 - a
+            ca := peek_u8(rt, peek_u8(dst, a))
+            cb := peek_u8(rt, peek_u8(dst, b))
+            poke_u8(dst, a, cb)
+            poke_u8(dst, b, ca)
+            heavy = heavy | peek_u8(rt, 4096 + cb)
+            heavy = heavy | peek_u8(rt, 4096 + ca)
+            cc = cc + 1
+        }
+        row = row + 10
+    }
+    poke_u8(dst, 136, heavy)
+    sc := peek_i32(dst, 120)
+    poke_i32(dst, 120, 0 - sc)
+    w0 := peek_u8(dst, 124)
+    w1 := peek_u8(dst, 125)
+    b0 := peek_u8(dst, 126)
+    b1 := peek_u8(dst, 127)
+    poke_u8(dst, 124, b0)
+    poke_u8(dst, 125, b1)
+    poke_u8(dst, 126, w0)
+    poke_u8(dst, 127, w1)
+    ep := peek_i32(dst, 128)
+    kp := peek_i32(dst, 132)
+    if nullmove == 1 {
+        poke_i32(dst, 128, 0)
+        poke_i32(dst, 132, 0)
+    } else {
+        if ep != 0 {
+            poke_i32(dst, 128, 119 - ep)
+        }
+        if kp != 0 {
+            poke_i32(dst, 132, 119 - kp)
+        }
+    }
+}
+
+// apply move src->dst and rotate (full sunfish move())
+func applymove(cx, pos, mv, dst) {
+    i := mv & 255
+    j := (mv >> 8) & 255
+    prom := mv >> 16
+    p := peek_u8(pos, i)
+    // copy board
+    k := 0
+    for k < 15 {
+        poke_i64(dst, k * 8, peek_i64(pos, k * 8))
+        k = k + 1
+    }
+    sc := peek_i32(pos, 120) + value(cx, pos, mv)
+    poke_i32(dst, 120, sc)
+    poke_u8(dst, j, p)
+    poke_u8(dst, i, 46)
+    w0 := peek_u8(pos, 124)
+    w1 := peek_u8(pos, 125)
+    b0 := peek_u8(pos, 126)
+    b1 := peek_u8(pos, 127)
+    if i == 91 {
+        w0 = 0
+    }
+    if i == 98 {
+        w1 = 0
+    }
+    if j == 28 {
+        b0 = 0
+    }
+    if j == 21 {
+        b1 = 0
+    }
+    ep := 0
+    kp := 0
+    if p == 75 {
+        w0 = 0
+        w1 = 0
+        dd := i - j
+        if dd < 0 {
+            dd = 0 - dd
+        }
+        if dd == 2 {
+            kp = (i + j) / 2
+            corner := 98
+            if j < i {
+                corner = 91
+            }
+            poke_u8(dst, corner, 46)
+            poke_u8(dst, kp, 82)
+        }
+    }
+    if p == 80 {
+        if j >= 21 && j <= 28 {
+            poke_u8(dst, j, prom)
+        }
+        if j - i == -20 {
+            ep = i - 10
+        }
+        oep := peek_i32(pos, 128)
+        if j == oep {
+            poke_u8(dst, j + 10, 46)
+        }
+    }
+    poke_u8(dst, 124, w0)
+    poke_u8(dst, 125, w1)
+    poke_u8(dst, 126, b0)
+    poke_u8(dst, 127, b1)
+    poke_i32(dst, 128, ep)
+    poke_i32(dst, 132, kp)
+    tb := peek_i64(cx, 0)
+    rotatepos(dst, 0, tb + 4096)
+}
+
+// null move rotation: rotate only, ep/kp zeroed
+func nullrotate(cx, pos, dst) {
+    k := 0
+    for k < 20 {
+        poke_i64(dst, k * 8, peek_i64(pos, k * 8))
+        k = k + 1
+    }
+    tb := peek_i64(cx, 0)
+    rotatepos(dst, 1, tb + 4096)
+}
+
+// king capture: first move (in gen order) capturing king or landing within 1 of kp; 0 if none
+func kingcapture(cx, pos, buf) {
+    kp := peek_i32(pos, 132)
+    n := genmoves(cx, pos, buf)
+    t := 0
+    for t < n {
+        mv := peek_i32(buf, t * 4)
+        j := (mv >> 8) & 255
+        if peek_u8(pos, j) == 107 {
+            return mv
+        }
+        df := j - kp
+        if df < 0 {
+            df = 0 - df
+        }
+        if df < 2 {
+            return mv
+        }
+        t = t + 1
+    }
+    return 0
+}
