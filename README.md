@@ -1,5 +1,7 @@
 # machin-sunfish
 
+<p align="center"><img src="docs/icon.svg" width="112" alt="sun over waves — machin-sunfish"></p>
+
 A clean-room reimplementation of the [sunfish](https://github.com/thomasahle/sunfish) chess engine (2026 edition) in [MFL](https://github.com/javimosch/machin) (Machin Form Language), competing against the Blood language's sunfish port from [paint2blood](https://github.com/haalp/paint2blood).
 
 ## Results: machin beats Blood by ~1.14x, with exact semantic parity
