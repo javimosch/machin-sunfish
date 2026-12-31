@@ -4,27 +4,74 @@
 
 A clean-room reimplementation of the [sunfish](https://github.com/thomasahle/sunfish) chess engine (2026 edition) in [MFL](https://github.com/javimosch/machin) (Machin Form Language), competing against the Blood language's sunfish port from [paint2blood](https://github.com/haalp/paint2blood).
 
-## Results: machin beats Blood by ~1.14x, with exact semantic parity
+## Results: tie in short bursts, 6-12% faster in sustained play — with exact semantic parity
 
-Measured on the same machine (Intel i5-13400T, CT 203), same benchmark, interleaved runs, 10 repetitions each, median nodes/second at `go depth 7`:
+**Round-4 correction.** The originally published 1.14x win was measured on a binary whose
+transposition/killer tables were too small to sustain correct semantics in deep searches:
+in long depth-7 games the killer table saturated, the probe scan ran off the table and the
+engine could crash (SIGSEGV) or silently diverge. Round-4 verification caught this before
+anything was shared widely; the tables are now correctly sized, at a real speed cost in
+short-lived processes. This README is the corrected record (the round-3 numbers are in
+`bench/VERIFICATION.md` for history).
 
-| engine | median nps | mean nps |
-|---|---|---|
-| **machin-sunfish** | **1.674M** | 1.684M |
-| Blood's sunfish | 1.448M | 1.458M |
+Measured on the same machine (Intel i5-13400T, CT 203), same benchmark harness for both
+engines, `taskset` pinned to one core, strictly alternating runs, `go depth 7` on the
+initial position:
 
-**Ratio: 1.14-1.16x in machin's favor** (repeated measurements: 1.156, 1.139). Both engines report *identical node counts* — the searches are semantically the same, so this is a pure speed comparison.
+| workload (`go depth` shape) | machin | blood-default | blood-best | ratio vs default | ratio vs best |
+|---|---|---|---|---|---|
+| 7, short bursts (8 searches/process) | 1.405M | 1.417M | 1.395M | **0.992** | **1.007** |
+| 7, sustained (32 searches/process) | 1.640M | 1.510M | 1.471M | **1.086** | **1.115** |
+| 5, short bursts (8 searches/process) | 1.215M | 1.346M | 1.326M | **0.903** | **0.916** |
+| 5, sustained (32 searches/process) | 1.563M | 1.472M | 1.460M | **1.062** | **1.070** |
 
-Round 2 of this competition ended 1.5x in Blood's favor. Round 3 closed the gap entirely and then some, without any compiler changes — the levers were profiling, cache-layout work, and branch elimination in the hot loops (details below).
+**In one line: a statistical tie on the original short-burst benchmark, and a 6-12% win in
+sustained operation** — which is how a chess engine is actually used (one process, many searches).
+
+blood-default is what paint2blood's own harness builds (`blood build --release`);
+blood-best is the strongest configuration the Blood 0.0.28 toolchain exposes
+(`--opt 3 --lto full`, `BLOOD_CPU=native`) — it is not faster than the default build.
+All engines report *identical node counts* — the searches are semantically the same,
+so these are pure speed comparisons. Raw per-run numbers: `bench/verify2-data.json`.
+
+The split personality has a simple cause: exact semantics require big transposition/killer
+tables (the reference python dicts are unbounded below 10^6 entries), and a fresh process
+pays first-touch page-fault cost spread over its few searches. In sustained play — what a
+real chess engine actually does — that cost amortizes away and machin's compute advantage
+shows.
 
 ## Correctness: exact parity, validated by the opponent's own harness
 
-`compare.py` from paint2blood drives both engines over random games and diffs **every probe step**: depth, gamma, score, bestmove, cumulative node count.
+`compare.py` from paint2blood drives both engines against the reference python sunfish over
+random games and diffs **every probe step**: depth, gamma, score, bestmove, cumulative node count.
 
-- 74 searches / 5 games, 1,536 steps, 255,347 positions: **0 different** (final build)
-- This means the transposition-table semantics, MTD-bi bound updates, killer persistence, repetition detection, null-move pruning, futility/LMR reductions and mate scoring are all bit-exact — the strongest correctness contract in the competition.
+- depth 4: 74 searches / 5 games, 1,536 steps, 255,347 positions: **0 different** vs python sunfish
+- depth 7: 240 searches / 3 random games, 8,639 probe steps: **0 different** vs Blood's engine,
+  plus the full 48-search game sequence that crashed the round-3 binary (0 different)
+- transposition-table semantics, MTD-bi bound updates, killer persistence, repetition detection,
+  null-move pruning, futility/LMR reductions and mate scoring are all bit-exact — the strongest
+  correctness contract in the competition.
 
-Against python sunfish on the same machine this port is ~67x faster.
+The one documented theoretical divergence: the reference python caps `tp_move` at 10^6 entries
+with FIFO eviction, while this port sizes tables to never saturate below that threshold
+(measured worst case in validation games: ~131K unique killers) but does not replicate eviction
+beyond it. Validation-scale games never approach the threshold.
+
+Against python sunfish on the same machine this port is ~57-67x faster.
+
+### The round-4 verification story (honest version)
+
+Round 3 published a 1.14x win. Round 4's verification protocol — pinned core, strictly
+alternating runs, best-possible Blood build, and a depth-7 step-for-step parity check —
+found that the parity check itself crashed the round-3 engine. Root cause, pinned with
+AddressSanitizer: the killer table (2^17 slots) saturates in long depth-7 games (measured
+130,660 unique positions by search 47 of the crash game), the scan cap returned -1, and the
+store wrote 160 bytes before the table — sometimes crashing, sometimes silently corrupting.
+A second latent bug of the same family: the transposition table could saturate *within one
+large search* and hang the probe scan entirely. Both are fixed: tables now start at 2^19
+slots with ring-scan caps and guarded stores, and correctness is revalidated at depths 4 and 7.
+The speed cost of correctness is real in short-lived processes; see the results section.
+Full details and raw measurements: `bench/VERIFICATION.md`.
 
 ## Build
 
@@ -45,10 +92,10 @@ Outputs `info string <depth> <gamma> <score> <move> <nodes>` per MTD-bi probe an
 
 ## What made it fast (Round 3 optimization log)
 
-Starting point: ~1.1M nps vs Blood's ~1.5M (0.72x). Each step re-validated 0-diff with compare.py:
+Starting point: ~1.1M nps vs Blood's ~1.5M (0.72x). Each step re-validated 0-diff with compare.py at depth 4 (which, in hindsight, was not a deep-enough gate for table sizing — see the round-4 section):
 
 1. **Stale-terminating TT probes** — probe chains stop at the first stale-generation entry instead of scanning to virgin slots. Chains became self-limiting, eliminating the periodic full-table memsets entirely.
-2. **Cache-sized tables** — transposition table shrunk to 2^17-2^18 slots (~21-42MB) from 335MB; killer table to 2^17 slots from 84MB (with a scan cap for safety).
+2. **Cache-sized tables** — transposition table shrunk to 2^17-2^18 slots (~21-42MB) from 335MB; killer table to 2^17 slots from 84MB (with a scan cap for safety). **Round-4 caveat: this one went too far** — the shrunk tables were exact for depth-4 validation but saturated in long depth-7 games, causing the crash/hang documented above. The shipped tables are 2^19 slots for both, and the speed cost of that correction is part of why the final ratio is smaller than round 3 reported.
 3. **Rotation touches only real squares** — sunfish's board rotation is a 180-degree pair swap with case inversion; padding bytes are invariant, so 32 pairs suffice instead of 60, with a precomputed swapcase table replacing per-byte branches.
 4. **Killed integer division in move encode/decode** — the packing bases are powers of two; `>>`/`&` replaced `/`/`%` in `value()` (called ~30x per node) and friends.
 5. **Byte-class table in move generation** — one lookup classifies a square as upper/lower/padding/empty, replacing branch chains in the innermost scan loop; piece direction offsets/counts moved to direct table lookups.

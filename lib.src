@@ -93,42 +93,6 @@ func copystate(dst, src) {
 // cx slots: 16 ts, 24 tm, 32 hs, 72 tsgen, 80 tmgen, 88 inserts-since-reset counter
 
 // tp_score: 2^21 slots. probe for (pos, depth); insert=1 writes key+gen if absent. returns slot index or -1
-func tsprobe(cx, pos, depth, insert) {
-    ts := peek_i64(cx, 16)
-    gen := peek_i64(cx, 72)
-    h := hashpos(pos) + depth * 805306457
-    if h < 0 {
-        h = 0 - h
-    }
-    s := h & 2097151
-    for 1 == 1 {
-        base := ts + s * 160
-        g := peek_i64(base, 152)
-        if g == gen {
-            if peek_i32(base, 136) == depth {
-                if poseq(base, pos) == 1 {
-                    return s
-                }
-            }
-        } else {
-            if insert == 1 {
-                copypos136(pos, base)
-                poke_i32(base, 136, depth)
-                poke_i32(base, 140, -69290)
-                poke_i32(base, 144, 69290)
-                poke_i64(base, 152, gen)
-                cnt := peek_i64(cx, 88)
-                poke_i64(cx, 88, cnt + 1)
-                return s
-            }
-            if g == 0 {
-                return -1
-            }
-        }
-        s = (s + 1) & 131071
-    }
-    return -1
-}
 
 func copypos136(pos, dst) {
     r := 2
@@ -159,32 +123,6 @@ func poseqslot(base, pos) {
 }
 
 // tp_move: 2^19 slots, keyed by position only. returns slot or -1
-func tmprobe(cx, pos, insert) {
-    tm := peek_i64(cx, 24)
-    gen := peek_i64(cx, 80)
-    h := hashpos(pos)
-    s := h & 524287
-    for 1 == 1 {
-        base := tm + s * 160
-        g := peek_i64(base, 0)
-        if g == gen {
-            if poseqslot(base, pos) == 1 {
-                return s
-            }
-        } else {
-            if insert == 1 {
-                copypos136(pos, base)
-                poke_i64(base, 0, gen)
-                return s
-            }
-            if g == 0 {
-                return -1
-            }
-        }
-        s = (s + 1) & 524287
-    }
-    return -1
-}
 
 func tmget(cx, pos) {
     tm := peek_i64(cx, 24)
@@ -195,11 +133,6 @@ func tmget(cx, pos) {
     return peek_i32(tm + s * 160, 12)
 }
 
-func tmput(cx, pos, mv) {
-    tm := peek_i64(cx, 24)
-    s := tmprobe(cx, pos, 1)
-    poke_i32(tm + s * 160, 140, mv)
-}
 
 // history set: 2^13 slots, positions only
 func hsinsert(cx, pos) {
@@ -251,8 +184,8 @@ func tsprobeh(cx, pos, depth, insert, h) {
     if h2 < 0 {
         h2 = 0 - h2
     }
-    s := h2 & 131071
-    free := -1
+    s := h2 & 524287
+    start := s
     for 1 == 1 {
         base := ts + s * 160
         g := peek_i64(base, 0)
@@ -275,7 +208,10 @@ func tsprobeh(cx, pos, depth, insert, h) {
             }
             return -1
         }
-        s = (s + 1) & 131071
+        s = (s + 1) & 524287
+        if s == start {
+            return -1
+        }
     }
     return -1
 }
@@ -284,7 +220,7 @@ func tsprobeh(cx, pos, depth, insert, h) {
 func tmprobeh(cx, pos, insert, h) {
     tm := peek_i64(cx, 24)
     gen := peek_i64(cx, 80)
-    s := h & 131071
+    s := h & 524287
     start := s
     for 1 == 1 {
         base := tm + s * 160
@@ -303,7 +239,7 @@ func tmprobeh(cx, pos, insert, h) {
                 return -1
             }
         }
-        s = (s + 1) & 131071
+        s = (s + 1) & 524287
         if s == start {
             return -1
         }
@@ -1650,7 +1586,9 @@ func bound(cx, pos, gamma, depth, root, ply) {
                 if best >= gamma {
                     if mv != 0 && depth != 0 {
                         s2 := tmprobeh(cx, pos, 1, h)
-                        poke_i32(tm + s2 * 160, 12, mv)
+                        if s2 >= 0 {
+                            poke_i32(tm + s2 * 160, 12, mv)
+                        }
                     }
                     x = nseq + 1
                 }
@@ -1687,11 +1625,13 @@ func bound(cx, pos, gamma, depth, root, ply) {
         }
     }
     if root == 0 {
-        b9 := ts + tslot * 160
-        if best >= gamma {
-            poke_i32(b9, 12, best)
-        } else {
-            poke_i32(b9, 16, best)
+        if tslot >= 0 {
+            b9 := ts + tslot * 160
+            if best >= gamma {
+                poke_i32(b9, 12, best)
+            } else {
+                poke_i32(b9, 16, best)
+            }
         }
     }
     return best

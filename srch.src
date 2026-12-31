@@ -274,7 +274,9 @@ func bound(cx, pos, gamma, depth, root, ply) {
                 if best >= gamma {
                     if mv != 0 && depth != 0 {
                         s2 := tmprobeh(cx, pos, 1, h)
-                        poke_i32(tm + s2 * 160, 12, mv)
+                        if s2 >= 0 {
+                            poke_i32(tm + s2 * 160, 12, mv)
+                        }
                     }
                     x = nseq + 1
                 }
@@ -311,11 +313,13 @@ func bound(cx, pos, gamma, depth, root, ply) {
         }
     }
     if root == 0 {
-        b9 := ts + tslot * 160
-        if best >= gamma {
-            poke_i32(b9, 12, best)
-        } else {
-            poke_i32(b9, 16, best)
+        if tslot >= 0 {
+            b9 := ts + tslot * 160
+            if best >= gamma {
+                poke_i32(b9, 12, best)
+            } else {
+                poke_i32(b9, 16, best)
+            }
         }
     }
     return best
