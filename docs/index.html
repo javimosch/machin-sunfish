@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>machin-sunfish — clean-room sunfish in MFL, 1.14× faster than Blood</title>
+<title>machin-sunfish — clean-room sunfish in MFL, exact parity with Blood, faster in sustained play</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="machin-sunfish">
-<meta property="og:description" content="Clean-room sunfish chess engine in MFL: exact semantic parity, 1.14× faster than Blood's port, 73× faster than python.">
+<meta property="og:description" content="Clean-room sunfish chess engine in MFL: exact semantic parity at depths 4 and 7, tie with Blood in short bursts, 6-12% faster in sustained play, ~60× faster than python.">
 <meta property="og:url" content="https://javimosch.github.io/machin-sunfish/">
 <meta property="og:image" content="https://javimosch.github.io/machin-sunfish/og.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -45,7 +45,7 @@ a { color:var(--blue); }
 <img src="icon.svg" alt="machin-sunfish icon — sun over waves">
 <h1>machin-sunfish</h1>
 <div class="tag">Clean-room sunfish-2026 chess engine in MFL</div>
-<div class="win">1.14× faster than Blood — exact semantic parity</div>
+<div class="win">exact semantic parity — tie in short bursts, 6-12% faster in sustained play</div>
 <div class="buttons">
 <a class="gh" href="https://github.com/javimosch/machin-sunfish">GitHub</a>
 <a href="https://github.com/haalp/paint2blood">paint2blood bench</a>
@@ -55,22 +55,29 @@ a { color:var(--blue); }
 <h2>The race</h2>
 <p>A rematch against the <a href="https://blood-lang.org">Blood language</a>'s sunfish port from
 <a href="https://github.com/haalp/paint2blood">paint2blood</a>. Round 2 ended 1.5× in Blood's favor.
-Round 3 — no compiler changes, profiling plus cache-layout and branch-elimination work — closes the gap and takes the lead.</p>
+Round 3 — no compiler changes, profiling plus cache-layout and branch-elimination work — closed the gap. Round 4 verified the win rigorously before sharing, caught a memory bug in the process, and this is the corrected record.</p>
 <div class="card">
 <table>
-<tr><th>engine</th><th>median nodes/sec</th><th>mean nodes/sec</th></tr>
-<tr><td class="hl">machin-sunfish</td><td class="num hl">1.674M</td><td class="num">1.684M</td></tr>
-<tr><td>Blood's sunfish</td><td class="num">1.448M</td><td class="num">1.458M</td></tr>
+<tr><th>workload</th><th>machin</th><th>blood-best</th><th>ratio</th></tr>
+<tr><td>depth 7, short bursts</td><td class="num">1.405M</td><td class="num">1.395M</td><td class="num">1.007</td></tr>
+<tr><td class="hl">depth 7, sustained</td><td class="num hl">1.640M</td><td class="num">1.471M</td><td class="num hl">1.115</td></tr>
+<tr><td>depth 5, short bursts</td><td class="num">1.215M</td><td class="num">1.326M</td><td class="num">0.916</td></tr>
+<tr><td>depth 5, sustained</td><td class="num">1.563M</td><td class="num">1.460M</td><td class="num">1.070</td></tr>
 </table>
-<p class="small">Same machine (i5-13400T), same benchmark, interleaved runs, 10 reps each, <code>go depth 7</code>.
-Repeated measurements: ratio 1.156 and 1.139. Both engines report identical node counts — the searches are
-semantically the same, so this is a pure speed comparison. Versus python sunfish this port is ~73×.</p>
+<p class="small"><strong>Round-4 correction.</strong> The 1.14× first published here was real for the measured binary —
+but round-4 verification caught that binary crashing in long games: its exactness-preserving tables were too small,
+and saturation meant memory corruption. Correctness first: the tables are now correctly sized, and the honest picture
+is a tie on the original short-burst benchmark with a 6-12% machin win in sustained play — how engines actually run.
+Same machine (i5-13400T), pinned core, strictly alternating runs; node counts identical across engines in every shape.
+Full protocol and raw data: <a href="https://github.com/javimosch/machin-sunfish/tree/master/bench">bench/</a>.</p>
 </div>
 
 <h2>Correctness: exact parity, validated by the opponent's harness</h2>
 <p><code>compare.py</code> from paint2blood diffs <strong>every probe step</strong> of both engines over random games —
 depth, gamma, score, bestmove, cumulative node count:</p>
-<pre>74 searches in 5 games, 1,536 steps, 255,347 positions: 0 different</pre>
+<pre>depth 4 vs python:  74 searches in 5 games, 1,536 steps, 255,347 positions: 0 different
+depth 7 vs Blood:   240 searches in 3 games, 8,639 steps: 0 different
+crash-game replay:  48 searches, the exact sequence that killed the round-3 binary: 0 different</pre>
 <p>That makes the transposition-table semantics, MTD-bi bound updates, killer persistence, repetition detection,
 null-move pruning, futility/LMR reductions and mate scoring bit-exact — the strongest correctness contract in the competition.</p>
 
