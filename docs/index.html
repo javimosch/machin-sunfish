@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>machin-sunfish — clean-room sunfish in MFL, exact parity with Blood, faster in sustained play</title>
+<title>machin-sunfish — clean-room sunfish in MFL, exact parity with Blood; tie at depth 7, faster in sustained play</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="machin-sunfish">
-<meta property="og:description" content="Clean-room sunfish chess engine in MFL: exact semantic parity at depths 4 and 7, tie with Blood in short bursts, 6-12% faster in sustained play, ~60× faster than python.">
+<meta property="og:description" content="Clean-room sunfish chess engine in MFL: exact semantic parity at depths 4 and 7. Short bursts: tie with Blood at depth 7, ~8% slower at depth 5. Sustained play: 7-12% faster. ~60× faster than python.">
 <meta property="og:url" content="https://javimosch.github.io/machin-sunfish/">
 <meta property="og:image" content="https://javimosch.github.io/machin-sunfish/og.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -45,7 +45,7 @@ a { color:var(--blue); }
 <img src="icon.svg" alt="machin-sunfish icon — sun over waves">
 <h1>machin-sunfish</h1>
 <div class="tag">Clean-room sunfish-2026 chess engine in MFL</div>
-<div class="win">exact semantic parity — tie in short bursts, 6-12% faster in sustained play</div>
+<div class="win">exact parity — tie at depth 7, ~8% slower at depth 5 in short bursts; 7-12% faster sustained</div>
 <div class="buttons">
 <a class="gh" href="https://github.com/javimosch/machin-sunfish">GitHub</a>
 <a href="https://github.com/haalp/paint2blood">paint2blood bench</a>
@@ -67,7 +67,7 @@ Round 3 — no compiler changes, profiling plus cache-layout and branch-eliminat
 <p class="small"><strong>Round-4 correction.</strong> The 1.14× first published here was real for the measured binary —
 but round-4 verification caught that binary crashing in long games: its exactness-preserving tables were too small,
 and saturation meant memory corruption. Correctness first: the tables are now correctly sized, and the honest picture
-is a tie on the original short-burst benchmark with a 6-12% machin win in sustained play — how engines actually run.
+is a tie at depth 7 and an ~8% loss at depth 5 on the original short-burst benchmark, with a 7-12% machin win in sustained play (a shape added in round 4) — how engines actually run.
 Same machine (i5-13400T), pinned core, strictly alternating runs; node counts identical across engines in every shape.
 Full protocol and raw data: <a href="https://github.com/javimosch/machin-sunfish/tree/master/bench">bench/</a>.</p>
 </div>

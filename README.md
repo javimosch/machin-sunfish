@@ -4,7 +4,7 @@
 
 A clean-room reimplementation of the [sunfish](https://github.com/thomasahle/sunfish) chess engine (2026 edition) in [MFL](https://github.com/javimosch/machin) (Machin Form Language), competing against the Blood language's sunfish port from [paint2blood](https://github.com/haalp/paint2blood).
 
-## Results: tie in short bursts, 6-12% faster in sustained play — with exact semantic parity
+## Results: tie at depth 7 / ~8% slower at depth 5 in short bursts; 7-12% faster in sustained play — with exact semantic parity
 
 **Round-4 correction.** The originally published 1.14x win was measured on a binary whose
 transposition/killer tables were too small to sustain correct semantics in deep searches:
@@ -25,8 +25,9 @@ initial position:
 | 5, short bursts (8 searches/process) | 1.215M | 1.346M | 1.326M | **0.903** | **0.916** |
 | 5, sustained (32 searches/process) | 1.563M | 1.472M | 1.460M | **1.062** | **1.070** |
 
-**In one line: a statistical tie on the original short-burst benchmark, and a 6-12% win in
-sustained operation** — which is how a chess engine is actually used (one process, many searches).
+**In one line: a statistical tie at depth 7 but an 8% loss at depth 5 on the original
+short-burst benchmark shape; a 7-12% win in sustained operation** (32 searches/process — a
+shape added in round 4), which is how a chess engine is actually used.
 
 blood-default is what paint2blood's own harness builds (`blood build --release`);
 blood-best is the strongest configuration the Blood 0.0.28 toolchain exposes

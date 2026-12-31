@@ -10,8 +10,9 @@ The round-3 win (1.14x) was real **for the binary that was measured**, but that 
 not correct: its tables were too small to sustain exact semantics in long/deep games, and
 the failure mode was a memory-corrupting crash or silent divergence. Once correctness is
 fixed — tables large enough for validation-scale workloads, scan caps, guarded stores —
-the honest speed picture is: **short-burst processes: statistical tie with Blood's best
-build (~1.01-1.02); sustained play: machin ~1.09-1.10 faster**. Exact semantic parity now
+the honest speed picture is: **short-burst processes: statistical tie at depth 7 (1.007)
+but ~8% slower at depth 5 (0.916); sustained play: machin 7-12% faster (1.070-1.115)** —
+the sustained shape (32 searches/process) was added in round 4. Exact semantic parity now
 holds at depth 4 (python, 255K positions) AND depth 7 (Blood, step-for-step across random
 games including the game sequence that crashed the round-3 binary).
 
@@ -88,7 +89,8 @@ Strict alternation, pinned core 5, 16 rounds (short) / 8 rounds (sustained), nod
 Interpretation: the corrected engine pays first-touch page-fault cost on its large exact tables in
 every fresh process, which dominates short bursts (worst at depth 5, where searches are shortest).
 In sustained operation that cost amortizes and the compute advantage shows through. The round-3
-claim shape (short bursts at depth 7) is a **tie**; sustained play is a **6-12% machin win**.
+claim shape (short bursts) is a **tie at depth 7, an 8% loss at depth 5**; sustained play
+(a shape added in round 4) is a **7-12% machin win**.
 
 ### Why round-2's Blood numbers (1.64-1.71M) were higher than round-3's (1.45M)
 
